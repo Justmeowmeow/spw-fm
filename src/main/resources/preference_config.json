@@ -1,0 +1,51 @@
+{
+  "configs": [
+    {
+      "title": "界面与体验",
+      "config": "config.json",
+      "preferences": [
+        {
+          "key": "ui.show_sidebar_entry",
+          "type": "switch",
+          "title": "在左侧栏显示 Salt FM 入口",
+          "summary": "开启后在左侧栏显示“Salt FM”，关闭后显示顶部图标。默认开启；保存后自动切换。",
+          "default_value": true
+        },
+        {
+          "key": "ui.reduce_motion",
+          "type": "switch",
+          "title": "减少动效",
+          "summary": "关闭 Salt FM 的淡入淡出、展开与状态过渡，状态变化即时呈现。保存后生效。",
+          "default_value": false
+        }
+      ]
+    },
+    {
+      "title": "关于 Salt FM",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "button",
+          "title": "检查更新",
+          "summary": "当前版本 __PLUGIN_VERSION__ · 检查 GitHub Releases 最新版本",
+          "arrow_type": "link",
+          "on_click": "com.spw.fm.SaltFmPlugin.checkForUpdates"
+        },
+        {
+          "type": "button",
+          "title": "导出日志",
+          "summary": "保存近期运行日志到本地文件，并在文件管理器中选中",
+          "arrow_type": "none",
+          "on_click": "com.spw.fm.SaltFmPlugin.exportLogs"
+        },
+        {
+          "type": "button",
+          "title": "意见反馈",
+          "summary": "前往 GitHub Issues 报告问题或提出建议",
+          "arrow_type": "link",
+          "on_click": "com.spw.fm.SaltFmPlugin.openFeedback"
+        }
+      ]
+    }
+  ]
+}

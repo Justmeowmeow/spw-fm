@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+build/
+.idea/
+*.iml
+out/
+local.properties
+.tmp/
+
+# Local agent plugins and development/architecture docs (kept local, not committed to public GitHub)
+.agents/
+/AGENTS.md
+/CHANGELOG.md
+/docs/*.md
+/docs/*.html
