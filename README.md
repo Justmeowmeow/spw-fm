@@ -1,6 +1,6 @@
 # Salt FM
 
-面向 **Salt Player for Windows** 的纯本地私人电台（FM）插件。无需联网、无需登录，也不会改动你的音频文件。
+面向 **Salt Player for Windows** 的纯本地私人电台（FM）插件。
 
 ![Salt FM](assets/preview.jpg)
 
