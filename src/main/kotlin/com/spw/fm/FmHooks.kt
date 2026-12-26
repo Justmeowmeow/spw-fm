@@ -3,10 +3,10 @@
 package com.spw.fm
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -19,6 +19,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.currentComposer
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
@@ -441,12 +442,18 @@ internal fun FmHostOverlay(
     }
     CompositionLocalProvider(LocalFmReducedMotion provides controller.hostPreferences.reduceMotion) {
         HostSidebarSelectionSync(isOpen = controller.isOpen, openTriggerSeq = controller.openTriggerSeq)
-        AnimatedVisibility(
-            visibleState = fmVisibilityState(controller.isOpen),
-            enter = fadeIn(fmTween(180)) + slideInVertically(fmTween(210)) { it / 28 },
-            exit = fadeOut(fmTween(140)) + slideOutVertically(fmTween(160)) { it / 40 }
-        ) {
-            FmScreen(controller = controller, startInsetDp = startInsetDp)
+        if (controller.isOpen) {
+            val reduced = LocalFmReducedMotion.current
+            val enterState = remember(reduced) {
+                MutableTransitionState(reduced).apply { targetState = true }
+            }
+            AnimatedVisibility(
+                visibleState = enterState,
+                enter = fadeIn(fmTween(180)) + slideInVertically(fmTween(210)) { it / 28 },
+                exit = ExitTransition.None
+            ) {
+                FmScreen(controller = controller, startInsetDp = startInsetDp)
+            }
         }
     }
 }

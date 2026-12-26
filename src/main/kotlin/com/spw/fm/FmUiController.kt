@@ -54,11 +54,14 @@ internal class FmUiController(
             )
             true
         }
-        if (triggerLoad) onFirstOpen()
+        if (triggerLoad) {
+            Snapshot.sendApplyNotifications()
+            onFirstOpen()
+        }
     }
 
     fun close() {
-        synchronized(lock) {
+        val closed = synchronized(lock) {
             if (disposed) return
             uiState = uiState.copy(
                 isOpen = false,
@@ -68,7 +71,9 @@ internal class FmUiController(
                 showChannelDrawer = false,
                 showOnboarding = false
             )
+            true
         }
+        if (closed) Snapshot.sendApplyNotifications()
     }
 
     fun openOnboarding() {

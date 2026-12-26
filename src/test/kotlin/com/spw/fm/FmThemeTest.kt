@@ -196,4 +196,50 @@ class FmThemeTest {
             }
         }
     }
+
+    @Test
+    fun `FmHostOverlay removes FmScreen immediately on close with zero lingering frames`() {
+        registerSkikoComposeImplementation()
+        val controller = FmUiController()
+        controller.updateSettings(FmSettings(onboardingCompleted = true))
+        controller.updateHostPreferences(FmHostPreferences(reduceMotion = false))
+        fun hasVisiblePixels(scene: androidx.compose.ui.scene.ComposeScene): Boolean {
+            Surface.makeRasterN32Premul(320, 200).use { surface ->
+                scene.draw(surface.canvas.asComposeCanvas())
+                val img = surface.makeImageSnapshot()
+                val info = img.imageInfo
+                val bytes = org.jetbrains.skia.Bitmap().apply {
+                    allocPixels(info)
+                    img.readPixels(this)
+                }.readPixels(info) ?: return false
+                for (i in 3 until bytes.size step 4) {
+                    if (bytes[i] != 0.toByte()) return true
+                }
+                return false
+            }
+        }
+        FrameRecomposer(Dispatchers.Unconfined).use { frames ->
+            CanvasLayersComposeScene(
+                frameRecomposer = frames,
+                density = Density(1f),
+                size = IntSize(320, 200)
+            ).use { scene ->
+                scene.setContent {
+                    SaltTheme(configs = SaltConfigs.default(isDarkTheme = true)) {
+                        FmHostOverlay(controller = controller, startInsetDp = 0f)
+                    }
+                }
+                controller.open()
+                frames.performFrame(16_000_000L)
+                frames.performFrame(120_000_000L)
+                scene.measureAndLayout()
+                assertTrue(hasVisiblePixels(scene), "FmScreen should be drawn while open")
+
+                controller.close()
+                frames.performFrame(136_000_000L)
+                scene.measureAndLayout()
+                assertEquals(false, hasVisiblePixels(scene), "FmScreen must vanish on the exact frame isOpen becomes false")
+            }
+        }
+    }
 }
