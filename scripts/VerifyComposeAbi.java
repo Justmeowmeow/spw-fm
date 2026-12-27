@@ -358,6 +358,7 @@ public class VerifyComposeAbi {
             method(controller, "getPlayerState", "()" + type("PISCES_PLAYER_STATE_CLASS"), false, false);
             method(controller, "getPlaybackSpeed", "()F", false, false);
             mapped(owner("PLAYBACK_MONITOR_CLASS"), "PLAYBACK_PROGRESS_METHOD", "()" + type("STATE_FLOW_CLASS"), false);
+            mapped(owner("PLAYBACK_MONITOR_CLASS"), "PLAYBACK_IS_PLAYING_METHOD", "()" + type("STATE_FLOW_CLASS"), false);
             mapped(owner("PISCES_PROGRESS_CLASS"), "PISCES_PROGRESS_POSITION_METHOD", "()J", false);
             mapped(owner("PISCES_PROGRESS_CLASS"), "PISCES_PROGRESS_DURATION_METHOD", "()J", false);
             mapped(owner("PLAYBACK_MONITOR_CLASS"), "PLAYBACK_LYRICS_TIME_METHOD", "()" + type("STATE_FLOW_CLASS"), false);

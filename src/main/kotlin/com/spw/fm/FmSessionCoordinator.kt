@@ -53,6 +53,10 @@ internal class FmSessionCoordinator(
     private var recentSkipTimestamps = ArrayDeque<Long>()
     private var maxObservedPositionMs = 0L
     private var completedRecordedForKey: String? = null
+    private var playCommittedAtMs = 0L
+    private var userRequestedPauseAtMs = 0L
+    private var lastPolledPositionMs = -1L
+    private var consecutivePositionAdvancePolls = 0
     private var pollTask: ScheduledFuture<*>? = null
     private var advanceInFlight = false
     private var sleepPausedAtEnd = false
@@ -228,6 +232,10 @@ internal class FmSessionCoordinator(
                             val effDur = maxOf(pb.durationMs, restored.durationMs)
                             maxObservedPositionMs = pb.positionMs.coerceAtLeast(0L)
                             completedRecordedForKey = null
+                            playCommittedAtMs = 0L
+                            userRequestedPauseAtMs = 0L
+                            lastPolledPositionMs = pb.positionMs.coerceAtLeast(0L)
+                            consecutivePositionAdvancePolls = 0
                             if (recentTrackKeys.lastOrNull() != restored.trackKey) {
                                 recentTrackKeys.addLast(restored.trackKey)
                                 while (recentTrackKeys.size > MAX_RECENT_KEYS) recentTrackKeys.removeFirst()
@@ -357,6 +365,9 @@ internal class FmSessionCoordinator(
             pausedBySleep = sleepPausedAtEnd
             targetPlaying = !state.isPlaying
             myEpoch = epoch
+            if (currentTrack != null && radioActive && !pausedBySleep) {
+                userRequestedPauseAtMs = if (!targetPlaying) clock() else 0L
+            }
         }
 
         if (pausedBySleep) {
@@ -387,13 +398,16 @@ internal class FmSessionCoordinator(
         }
 
         submit(auxExecutor, onReject = { emitNotice("播控请求过于频繁") }) {
-            val result = hostPort.controlPlayback("toggle")
+            val result = hostPort.controlPlayback(if (targetPlaying) "play" else "pause")
             if (result.isFailure) {
                 FmLog.warn("切换播放状态失败", result.exceptionOrNull())
                 emitNotice("播控失败，请检查播放器状态")
                 return@submit
             }
             val toggled = updateIfEpoch(myEpoch) { it.copy(isPlaying = targetPlaying) } ?: return@submit
+            if (targetPlaying) {
+                startPollingIfNeeded()
+            }
             emitState(toggled)
         }
     }
@@ -1063,18 +1077,31 @@ internal class FmSessionCoordinator(
     /** 来自宿主官方 PlaybackExtensionPoint 的即时播停通知，零延迟同步播放/暂停按钮。 */
     internal fun onHostIsPlayingChanged(playing: Boolean) {
         val checkEof: Boolean
+        val restartPolling: Boolean
         val updated = synchronized(lock) {
             if (closed || !state.isRadioActive || advanceInFlight || sleepPausedAtEnd) return
+            if (!playing) {
+                val inStartGrace = playCommittedAtMs > 0L && (clock() - playCommittedAtMs) in 0L until PLAY_START_GRACE_MS
+                if (inStartGrace && maxObservedPositionMs == 0L && userRequestedPauseAtMs < playCommittedAtMs) {
+                    return
+                }
+            } else {
+                userRequestedPauseAtMs = 0L
+            }
             val changed = state.isPlaying != playing
             val effDur = maxOf(state.durationMs, state.currentTrack?.durationMs ?: 0L)
             checkEof = changed && !playing && effDur > 0L &&
                 maxObservedPositionMs >= (effDur - EOF_STOP_MARGIN_MS).coerceAtLeast(effDur / 2L)
+            restartPolling = playing && state.isRadioActive
             if (!changed) {
                 null
             } else {
                 state = state.copy(isPlaying = playing, playbackUnavailable = false)
                 state
             }
+        }
+        if (restartPolling) {
+            startPollingIfNeeded()
         }
         if (updated != null) {
             emitState(updated)
@@ -1084,13 +1111,20 @@ internal class FmSessionCoordinator(
         }
     }
 
-    /** 来自宿主官方 PlaybackExtensionPoint 的进度/Seek 通知，降低轮询延迟。 */
+    /** 来自宿主官方 PlaybackExtensionPoint 的进度/Seek 通知，降低轮询延迟并自愈误报暂停。 */
     internal fun onHostPositionUpdated(positionMs: Long, forceEmit: Boolean) {
         val safePos = positionMs.coerceAtLeast(0L)
         val updated = synchronized(lock) {
             if (closed || !state.isRadioActive || advanceInFlight) return
             if (safePos > maxObservedPositionMs) {
                 maxObservedPositionMs = safePos
+            }
+            if (forceEmit) {
+                lastPolledPositionMs = safePos
+                consecutivePositionAdvancePolls = 0
+            } else if (safePos > state.positionMs && !state.isPlaying && !sleepPausedAtEnd) {
+                state = state.copy(isPlaying = true, positionMs = safePos, playbackUnavailable = false)
+                return@synchronized state
             }
             if (!forceEmit && abs(safePos - state.positionMs) < POSITION_EMIT_DELTA_MS) {
                 return
@@ -1099,6 +1133,20 @@ internal class FmSessionCoordinator(
             state
         }
         emitState(updated)
+    }
+
+    /** 来自宿主官方 PlaybackExtensionPoint 的自然播完信号，兜底触发下一首衔接。 */
+    internal fun onHostPlaybackEnded() {
+        synchronized(lock) {
+            if (closed || !state.isRadioActive || advanceInFlight || sleepPausedAtEnd) return
+            if (playCommittedAtMs > 0L &&
+                (clock() - playCommittedAtMs) in 0L until END_SIGNAL_MIN_AGE_MS &&
+                maxObservedPositionMs < END_SIGNAL_MIN_AGE_MS
+            ) {
+                return
+            }
+        }
+        submit(auxExecutor, onReject = {}) { pollPlaybackOnce(fromEofSignal = true) }
     }
 
     /** 可供单元测试直接确定性驱动的单次播放状态核验。 */
@@ -1127,6 +1175,12 @@ internal class FmSessionCoordinator(
                 val pb = res.value
                 val sameTrack = currentTrack.matchesIdentity(pb.currentTrackId, pb.currentTrackPath)
                 if (!sameTrack) {
+                    val inStartGrace = synchronized(lock) {
+                        playCommittedAtMs > 0L && (clock() - playCommittedAtMs) in 0L until PLAY_START_GRACE_MS
+                    }
+                    if (inStartGrace && pb.queueSize <= 1) {
+                        return
+                    }
                     // 用户主动切换到其他专辑/歌单：立即让出播放权，绝不干扰非电台播放
                     val yielded = updateIfEpoch(myEpoch) {
                         it.copy(isRadioActive = false, isPlaying = false, playbackUnavailable = false)
@@ -1144,6 +1198,14 @@ internal class FmSessionCoordinator(
                     val wasPlaying = state.isPlaying
                     val effDur = if (pb.durationMs > 0L) pb.durationMs else currentTrack.durationMs
                     if (pb.positionMs > maxObservedPositionMs) maxObservedPositionMs = pb.positionMs
+                    val posDelta = if (lastPolledPositionMs >= 0L) pb.positionMs - lastPolledPositionMs else 0L
+                    val posAdvancing = posDelta in 100L..2_500L
+                    lastPolledPositionMs = pb.positionMs
+                    consecutivePositionAdvancePolls = if (posAdvancing) consecutivePositionAdvancePolls + 1 else 0
+                    val inStartGrace = playCommittedAtMs > 0L && (clock() - playCommittedAtMs) in 0L until PLAY_START_GRACE_MS
+                    val suppressStartupPause = inStartGrace && !pb.isPlaying && pb.positionMs == 0L &&
+                        maxObservedPositionMs == 0L && userRequestedPauseAtMs < playCommittedAtMs && state.isPlaying
+                    val effectivePlaying = pb.isPlaying || consecutivePositionAdvancePolls >= 2 || suppressStartupPause
                     val ratio = if (effDur > 0L) maxObservedPositionMs.toDouble() / effDur.toDouble() else 0.0
                     if (ratio >= COMPLETION_RATIO && completedRecordedForKey != currentTrack.trackKey) {
                         completedRecordedForKey = currentTrack.trackKey
@@ -1159,21 +1221,25 @@ internal class FmSessionCoordinator(
                         profileUpdate = nextProf
                     }
                     state = state.copy(
-                        isPlaying = pb.isPlaying,
+                        isPlaying = effectivePlaying,
                         positionMs = pb.positionMs,
                         durationMs = effDur,
                         playbackUnavailable = false
                     )
                     if (!advanceInFlight && effDur > 0L) {
                         val nearEndThreshold = (effDur - EOF_STOP_MARGIN_MS).coerceAtLeast(effDur / 2L)
-                        val approachingEnd = pb.isPlaying && pb.positionMs >= effDur - END_MARGIN_MS
-                        val stoppedAtEnd = !pb.isPlaying && (wasPlaying || fromEofSignal) &&
+                        val approachingEnd = effectivePlaying && pb.positionMs >= effDur - END_MARGIN_MS
+                        val stoppedAtEnd = !effectivePlaying && (wasPlaying || fromEofSignal) &&
                             maxObservedPositionMs >= nearEndThreshold &&
                             (pb.positionMs >= nearEndThreshold || pb.positionMs <= END_MARGIN_MS)
-                        val loopedBackToStart = pb.isPlaying && effDur > 10_000L &&
+                        val endedBySignal = fromEofSignal && !effectivePlaying &&
+                            (maxObservedPositionMs >= effDur / 2L ||
+                                pb.positionMs >= nearEndThreshold ||
+                                pb.positionMs <= END_MARGIN_MS)
+                        val loopedBackToStart = effectivePlaying && effDur > 10_000L &&
                             maxObservedPositionMs >= nearEndThreshold &&
                             pb.positionMs <= 2_000L
-                        if (approachingEnd || stoppedAtEnd || loopedBackToStart) {
+                        if (approachingEnd || stoppedAtEnd || endedBySignal || loopedBackToStart) {
                             when {
                                 state.sleepRemainingTracks == 1 -> {
                                     shouldSleepPause = true
@@ -1228,6 +1294,10 @@ internal class FmSessionCoordinator(
             refreshEpoch++
             advanceInFlight = false
             prefetchedNext = null
+            playCommittedAtMs = 0L
+            userRequestedPauseAtMs = 0L
+            lastPolledPositionMs = -1L
+            consecutivePositionAdvancePolls = 0
             task = pollTask
             pollTask = null
             state = state.copy(isRadioActive = false, isPlaying = false)
@@ -1343,6 +1413,10 @@ internal class FmSessionCoordinator(
             prefetchedNext = null
             maxObservedPositionMs = 0L
             completedRecordedForKey = null
+            playCommittedAtMs = now
+            userRequestedPauseAtMs = 0L
+            lastPolledPositionMs = -1L
+            consecutivePositionAdvancePolls = 0
             if (!fromSkip) {
                 recentSkipTimestamps.clear()
             }
@@ -1469,7 +1543,7 @@ internal class FmSessionCoordinator(
     }
 
     private fun resolveValidChannel(current: FmChannel, catalog: List<ChannelEntry>): FmChannel =
-        if (catalog.any { it.channel.id == current.id }) current else FmChannel.Personal
+        catalog.firstOrNull { it.channel.id == current.id }?.channel ?: FmChannel.Personal
 
     private fun buildBlockedTracks(snap: LibrarySnapshot, profile: TasteProfileSnapshot): List<BlockedTrackItem> =
         profile.blockedKeys.map { key ->
@@ -1528,6 +1602,8 @@ internal class FmSessionCoordinator(
         const val RAPID_SKIP_BURST_COUNT = 3
         const val END_MARGIN_MS = 1_500L
         const val EOF_STOP_MARGIN_MS = 3_500L
+        const val PLAY_START_GRACE_MS = 2_500L
+        const val END_SIGNAL_MIN_AGE_MS = 2_000L
         const val MAX_RECENT_KEYS = 32
         const val MAX_HISTORY_ITEMS = 20
         const val LIBRARY_RESYNC_COOLDOWN_MS = 15_000L

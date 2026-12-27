@@ -12,6 +12,7 @@ internal object MetadataFeatureExtractor {
         val genres = TrackKeyRules.splitAndNormalizeGenres(track.genre, mergeAliases = mergeSimilarGenres)
         val language = TrackKeyRules.inferLanguageHint(track.title, track.artist, track.album, genres)
         val decade = TrackKeyRules.decadeLabel(track.year)
+        val moodCue = TrackKeyRules.inferMoodCue(track.title, track.album)
         return TrackFeatures(
             trackKey = track.trackKey,
             primaryArtist = primaryArtist,
@@ -21,7 +22,8 @@ internal object MetadataFeatureExtractor {
             decade = decade,
             genres = genres,
             language = language,
-            durationMs = track.durationMs
+            durationMs = track.durationMs,
+            moodCue = moodCue
         )
     }
 }

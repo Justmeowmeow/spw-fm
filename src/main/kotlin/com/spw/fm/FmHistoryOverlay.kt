@@ -461,8 +461,9 @@ internal fun FmChannelDrawerOverlay(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .fillMaxHeight()
-                .width(320.dp)
-                .padding(top = topOffset, end = SaltTheme.dimens.padding, bottom = bottomInset)
+                .widthIn(max = 320.dp)
+                .fillMaxWidth()
+                .padding(top = topOffset, start = 16.dp, end = SaltTheme.dimens.padding, bottom = bottomInset)
                 .shadow(16.dp, RoundedCornerShape(16.dp))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },

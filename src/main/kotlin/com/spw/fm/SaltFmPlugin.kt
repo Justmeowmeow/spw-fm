@@ -98,8 +98,14 @@ private fun resolveInitialChannel(id: String): FmChannel = when (id) {
                 else -> null
             }
             if (dim != null) {
-                val mappedName = if (dim == ChannelDimension.DECADE) normalizeLegacyDecadeLabel(parts[1]) else parts[1]
-                FmChannel.Category("${parts[0]}:$mappedName", mappedName, dim)
+                if (dim == ChannelDimension.MOOD) {
+                    val mood = AcousticMood.entries.firstOrNull { it.key == parts[1] || it.label == parts[1] }
+                    if (mood != null) FmChannel.Category("mood:${mood.key}", mood.label, ChannelDimension.MOOD)
+                    else FmChannel.Personal
+                } else {
+                    val mappedName = if (dim == ChannelDimension.DECADE) normalizeLegacyDecadeLabel(parts[1]) else parts[1]
+                    FmChannel.Category("${parts[0]}:$mappedName", mappedName, dim)
+                }
             } else {
                 FmChannel.Personal
             }
@@ -446,6 +452,10 @@ class SaltFmPlugin(
 
         internal fun onHostIsPlayingChanged(isPlaying: Boolean) {
             activeCoordinator?.onHostIsPlayingChanged(isPlaying)
+        }
+
+        internal fun onHostPlaybackEnded() {
+            activeCoordinator?.onHostPlaybackEnded()
         }
 
         internal fun onHostPositionUpdated(positionMs: Long, forceEmit: Boolean) {

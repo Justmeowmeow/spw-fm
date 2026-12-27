@@ -58,4 +58,13 @@ class TrackKeyRulesTest {
         assertEquals("2020 年代", TrackKeyRules.decadeLabel(2024))
         assertNull(TrackKeyRules.decadeLabel(0))
     }
+
+    @Test
+    fun `inferMoodCue detects calm and energetic title or album cues conservatively`() {
+        assertEquals(-1, TrackKeyRules.inferMoodCue("晴天 (Acoustic)", ""))
+        assertEquals(-1, TrackKeyRules.inferMoodCue("夜曲", "晚安钢琴版"))
+        assertEquals(1, TrackKeyRules.inferMoodCue("Track (Remix)", ""))
+        assertEquals(1, TrackKeyRules.inferMoodCue("电音串烧", "Club Mix"))
+        assertEquals(0, TrackKeyRules.inferMoodCue("七里香", "七里香"))
+    }
 }

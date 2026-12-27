@@ -33,7 +33,7 @@ if (Test-Path -LiteralPath $zipPath) {
 $excludedTopNames = @(
     ".tmp", ".agents", ".git", ".gradle", ".kotlin", ".idea",
     "build", "out", "local.properties",
-    "AGENTS.md", "CHANGELOG.md", "docs"
+    "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "docs"
 )
 
 Add-Type -AssemblyName System.IO.Compression

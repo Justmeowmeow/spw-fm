@@ -1,0 +1,74 @@
+name: Build and Release SPMOD
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests and build .spmod
+        run: |
+          New-Item -ItemType Directory -Force -Path .tmp/test-data | Out-Null
+          ./gradlew.bat test plugin --no-daemon --console=plain
+
+      - name: Run static checks
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/verify-abi.ps1
+
+      - name: Verify .spmod artifact
+        run: |
+          if (-not (Get-ChildItem -Path 'build/libs/*.spmod' -File)) {
+            throw 'Missing .spmod artifact'
+          }
+
+      - name: Upload .spmod artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spw-fm-spmod
+          path: build/libs/*.spmod
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: spw-fm-spmod
+          path: build/libs
+
+      - name: Publish GitHub Release on tag
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Salt FM ${{ github.ref_name }}
+          draft: false
+          fail_on_unmatched_files: true
+          files: build/libs/*.spmod

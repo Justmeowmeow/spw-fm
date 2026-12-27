@@ -359,11 +359,20 @@ class FmSessionCoordinatorTest {
 
     @Test
     fun `onHostIsPlayingChanged and onHostPositionUpdated sync radio state immediately`() {
+        var now = 1_000_000L
         val host = FakeHostPort(tracks)
-        val (coord, _) = newCoordinator(host)
+        val direct = DirectExecutorService()
+        val coord = FmSessionCoordinator(
+            hostPort = host,
+            engine = RecommendationEngine(clock = { now }, random = Random(42)),
+            engineExecutor = direct,
+            auxExecutor = direct,
+            clock = { now }
+        )
         coord.ensureLoadedAndStart()
         assertTrue(coord.currentState().isPlaying)
 
+        now += 3_000L
         coord.onHostIsPlayingChanged(false)
         assertFalse(coord.currentState().isPlaying)
         coord.onHostIsPlayingChanged(true)
@@ -676,8 +685,9 @@ class FmSessionCoordinatorTest {
     }
 
     @Test
-    fun `togglePlayPause does not double-flip when host emits callback synchronously`() {
+    fun `togglePlayPause sends explicit play and pause and does not double-flip`() {
         lateinit var coord: FmSessionCoordinator
+        val actions = mutableListOf<String>()
         val host = object : FmHostPort {
             var pb: HostReadResult<FmPlaybackState> = HostReadResult.Unavailable("None")
             override fun hasLibraryPermission(): Boolean = true
@@ -690,9 +700,12 @@ class FmSessionCoordinatorTest {
                 return Result.success(Unit)
             }
             override fun controlPlayback(action: String): Result<Unit> {
-                if (action == "toggle") {
+                actions += action
+                if (action == "pause" || action == "toggle") {
                     // Simulate PlaybackExtensionPoint firing synchronously before controlPlayback returns
                     coord.onHostIsPlayingChanged(false)
+                } else if (action == "play") {
+                    coord.onHostIsPlayingChanged(true)
                 }
                 return Result.success(Unit)
             }
@@ -710,7 +723,133 @@ class FmSessionCoordinatorTest {
         assertEquals(true, coord.currentState().isPlaying)
 
         coord.togglePlayPause()
+        assertEquals(listOf("pause"), actions)
         assertEquals(false, coord.currentState().isPlaying, "Must stay paused and not double-flip back to playing")
+
+        coord.togglePlayPause()
+        assertEquals(listOf("pause", "play"), actions)
+        assertEquals(true, coord.currentState().isPlaying, "Must resume with explicit play action")
+    }
+
+    @Test
+    fun `startup grace ignores stale single track and transient pause while multi-track switch still yields`() {
+        var now = 1_000_000L
+        val host = FakeHostPort(tracks)
+        val direct = DirectExecutorService()
+        val coord = FmSessionCoordinator(
+            hostPort = host,
+            engine = RecommendationEngine(clock = { now }, random = Random(14)),
+            engineExecutor = direct,
+            auxExecutor = direct,
+            clock = { now }
+        )
+        coord.ensureLoadedAndStart()
+        val first = assertNotNull(coord.currentState().currentTrack)
+
+        // Advance clock by 500ms (inside 2.5s startup grace window): stale single-track queue must not yield
+        now += 500L
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(false, "prev_id", "D:/Music/prev.flac", 0L, 200_000L, "Circle", 1, 0)
+        )
+        coord.pollPlaybackOnce()
+        assertTrue(coord.currentState().isRadioActive)
+        assertTrue(coord.currentState().isPlaying)
+
+        // Transient isPlaying=false at 0ms during startup grace must be ignored
+        coord.onHostIsPlayingChanged(false)
+        assertTrue(coord.currentState().isPlaying)
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(false, first.id, first.path, 0L, first.durationMs, "Circle", 1, 0)
+        )
+        coord.pollPlaybackOnce()
+        assertTrue(coord.currentState().isPlaying)
+
+        // Switching to a multi-track playlist (queueSize = 10) yields immediately even inside startup grace
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(true, "other_id", "D:/Other/playlist.flac", 0L, 200_000L, "Circle", 10, 0)
+        )
+        coord.pollPlaybackOnce()
+        assertFalse(coord.currentState().isRadioActive)
+    }
+
+    @Test
+    fun `advancing playback position heals erroneous paused state and auto-advances at EOF`() {
+        var now = 1_000_000L
+        val host = FakeHostPort(tracks)
+        val direct = DirectExecutorService()
+        val coord = FmSessionCoordinator(
+            hostPort = host,
+            engine = RecommendationEngine(clock = { now }, random = Random(15)),
+            engineExecutor = direct,
+            auxExecutor = direct,
+            clock = { now }
+        )
+        coord.ensureLoadedAndStart()
+        val first = assertNotNull(coord.currentState().currentTrack)
+
+        // Simulate host erroneously reporting isPlaying=false after grace period
+        now += 5_000L
+        coord.onHostIsPlayingChanged(false)
+        assertFalse(coord.currentState().isPlaying)
+
+        // Real clock tick via onHostPositionUpdated heals isPlaying back to true immediately
+        coord.onHostPositionUpdated(1_100L, forceEmit = false)
+        assertTrue(coord.currentState().isPlaying)
+
+        // Consecutive advancing polls also heal even if host read still reports isPlaying=false
+        coord.onHostIsPlayingChanged(false)
+        assertFalse(coord.currentState().isPlaying)
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(false, first.id, first.path, 2_000L, first.durationMs, "Circle", 1, 0)
+        )
+        coord.pollPlaybackOnce()
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(false, first.id, first.path, 2_500L, first.durationMs, "Circle", 1, 0)
+        )
+        coord.pollPlaybackOnce()
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(false, first.id, first.path, 3_000L, first.durationMs, "Circle", 1, 0)
+        )
+        coord.pollPlaybackOnce()
+        assertTrue(coord.currentState().isPlaying)
+
+        // Reaching near EOF heals and auto-advances
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(false, first.id, first.path, first.durationMs - 500L, first.durationMs, "Circle", 1, 0)
+        )
+        coord.pollPlaybackOnce()
+        assertNotEquals(first.trackKey, coord.currentState().currentTrack?.trackKey)
+    }
+
+    @Test
+    fun `onHostPlaybackEnded advances even when isPlaying was already false`() {
+        var now = 1_000_000L
+        val host = FakeHostPort(tracks)
+        val direct = DirectExecutorService()
+        val coord = FmSessionCoordinator(
+            hostPort = host,
+            engine = RecommendationEngine(clock = { now }, random = Random(16)),
+            engineExecutor = direct,
+            auxExecutor = direct,
+            clock = { now }
+        )
+        coord.ensureLoadedAndStart()
+        val first = assertNotNull(coord.currentState().currentTrack)
+        val playedBefore = host.played.size
+
+        // Stale Ended right after track commit is ignored
+        coord.onHostPlaybackEnded()
+        assertEquals(playedBefore, host.played.size)
+
+        // Real Ended after playback started advances cleanly even when isPlaying is already false and position reset to 0
+        now += 10_000L
+        coord.onHostIsPlayingChanged(false)
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(false, first.id, first.path, 0L, first.durationMs, "Circle", 1, 0)
+        )
+        coord.onHostPlaybackEnded()
+        assertEquals(playedBefore + 1, host.played.size)
+        assertNotEquals(first.trackKey, coord.currentState().currentTrack?.trackKey)
     }
 
     @Test
@@ -748,5 +887,24 @@ class FmSessionCoordinatorTest {
         val fb = coord.currentState().profile.feedbackFor(other.trackKey)
         assertEquals(false, fb.blocked)
         assertEquals(true, fb.hearted)
+    }
+
+    @Test
+    fun `restored mood channel resolves canonical localized display name`() {
+        val host = FakeHostPort(tracks)
+        val direct = DirectExecutorService()
+        val nightVec = AcousticVector(bpm = 74f, energy = 0.24f, brightness = 0.26f, dynamicRange = 0.50f)
+        val coord = FmSessionCoordinator(
+            hostPort = host,
+            engine = RecommendationEngine(clock = { 1_000_000L }, random = Random(17)),
+            engineExecutor = direct,
+            auxExecutor = direct,
+            clock = { 1_000_000L },
+            initialChannel = FmChannel.Category("mood:late_night", "late_night", ChannelDimension.MOOD),
+            acousticLookup = { nightVec }
+        )
+        coord.ensureLoadedAndStart()
+        assertEquals("mood:late_night", coord.currentState().activeChannel.id)
+        assertEquals("深夜静谧", coord.currentState().activeChannel.name)
     }
 }

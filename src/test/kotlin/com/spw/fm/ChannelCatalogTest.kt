@@ -99,6 +99,41 @@ class ChannelCatalogTest {
     }
 
     @Test
+    fun `mood classifier avoids loudness-war ballad, quiet rock, and drumless piano misclassifications`() {
+        val ballad = FmTrack("bal", "慢情歌", "A", "Alb", "A", "D:/bal.flac", 2020, "国语流行", 240_000L)
+        val loudBrightBallad = FmTrack("lbb", "高音慢歌", "A2", "Alb", "A2", "D:/lbb.flac", 2021, "国语流行", 245_000L)
+        val quietRock = FmTrack("rock", "老摇滚", "B", "Alb", "B", "D:/rock.flac", 1994, "摇滚", 210_000L)
+        val piano = FmTrack("pno", "钢琴独奏", "C", "Alb", "C", "D:/piano.flac", 2018, "纯音乐", 200_000L)
+        val groove = FmTrack("pop", "轻快流行", "D", "Alb", "D", "D:/pop.flac", 2022, "欧美流行", 190_000L)
+        val snap = LibrarySnapshot(listOf(ballad, loudBrightBallad, quietRock, piano, groove))
+
+        val vBallad = AcousticVector(bpm = 76f, energy = 0.82f, brightness = 0.58f, dynamicRange = 0.42f, pulseClarity = 0.30f, percussiveness = 0.16f, roughness = 0.08f)
+        val vLoudBrightBallad = AcousticVector(bpm = 82f, energy = 0.84f, brightness = 0.60f, dynamicRange = 0.40f, pulseClarity = 0.32f, percussiveness = 0.22f, roughness = 0.07f)
+        val vRock = AcousticVector(bpm = 142f, energy = 0.56f, brightness = 0.62f, dynamicRange = 0.36f, pulseClarity = 0.78f, percussiveness = 0.80f, roughness = 0.46f)
+        val vPiano = AcousticVector(bpm = 134f, energy = 0.45f, brightness = 0.40f, dynamicRange = 0.75f, pulseClarity = 0.08f, percussiveness = 0.12f, roughness = 0.06f)
+        val vGroove = AcousticVector(bpm = 116f, energy = 0.68f, brightness = 0.58f, dynamicRange = 0.50f, pulseClarity = 0.82f, percussiveness = 0.52f, roughness = 0.18f)
+
+        val cal = AcousticMoodCalibration.DEFAULT
+        assertTrue(AcousticMood.CHILL.matches(vBallad, cal, snap.featuresOf(ballad)))
+        assertTrue(!AcousticMood.ENERGETIC.matches(vBallad, cal, snap.featuresOf(ballad)))
+        assertTrue(AcousticMood.CHILL.matches(vLoudBrightBallad, cal, snap.featuresOf(loudBrightBallad)))
+        assertTrue(!AcousticMood.ENERGETIC.matches(vLoudBrightBallad, cal, snap.featuresOf(loudBrightBallad)))
+
+        assertTrue(AcousticMood.ENERGETIC.matches(vRock, cal, snap.featuresOf(quietRock)))
+        assertTrue(!AcousticMood.CHILL.matches(vRock, cal, snap.featuresOf(quietRock)))
+        assertTrue(!AcousticMood.LATE_NIGHT.matches(vRock, cal, snap.featuresOf(quietRock)))
+
+        assertTrue(AcousticMood.CHILL.matches(vPiano, cal, snap.featuresOf(piano)))
+        assertTrue(AcousticMood.LATE_NIGHT.matches(vPiano, cal, snap.featuresOf(piano)))
+        assertTrue(!AcousticMood.ENERGETIC.matches(vPiano, cal, snap.featuresOf(piano)))
+        assertTrue(!AcousticMood.UPBEAT.matches(vPiano, cal, snap.featuresOf(piano)))
+
+        assertTrue(AcousticMood.UPBEAT.matches(vGroove, cal, snap.featuresOf(groove)))
+        assertTrue(!AcousticMood.CHILL.matches(vGroove, cal, snap.featuresOf(groove)))
+        assertTrue(!AcousticMood.LATE_NIGHT.matches(vGroove, cal, snap.featuresOf(groove)))
+    }
+
+    @Test
     fun `adaptive mood calibration balances commercial loudness libraries across all four moods`() {
         val tracks = (1..120).map { i ->
             FmTrack("m$i", "曲目 $i", "歌手 $i", "专辑 $i", "歌手 $i", "D:/Music/m$i.flac", 2020, "Pop", 220_000L)
@@ -111,7 +146,10 @@ class ChannelCatalogTest {
             val energy = (0.54 + t * 0.32).toFloat()
             val bright = (0.35 + (((i * 37) % 120) / 119.0) * 0.33).toFloat()
             val dyn = (0.72 - t * 0.42).toFloat()
-            vectors[tracks[i].trackKey] = AcousticVector(bpm, energy, bright, dyn)
+            val pulse = (0.14 + (((i * 53) % 120) / 119.0) * 0.66).toFloat()
+            val perc = (0.12 + t * 0.68).toFloat()
+            val rough = (0.05 + t * 0.43).toFloat()
+            vectors[tracks[i].trackKey] = AcousticVector(bpm, energy, bright, dyn, pulse, perc, rough)
         }
         val catalog = ChannelCatalog.buildCatalog(
             snapshot = snap,

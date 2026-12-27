@@ -190,7 +190,8 @@ internal class RecommendationEngine(
                     recent2Genres = recent2Genres,
                     acousticVector = acVec,
                     currentAcoustic = currentAcoustic,
-                    acousticWeight = clampedAcousticWeight
+                    acousticWeight = clampedAcousticWeight,
+                    moodCalibration = moodCalibration
                 )
 
                 if (topSize < topK || scored.score > topScores[topSize - 1]) {
@@ -386,6 +387,13 @@ internal class RecommendationEngine(
             }
             val dist = abs(acoustic.energy - targetEnergy) * 0.65 + abs(acoustic.brightness - targetBright) * 0.35
             bias += ((0.42 - dist) * 0.38).coerceIn(-0.14, 0.16)
+            bias += when (slot) {
+                TimeSlot.LATE_NIGHT ->
+                    ((0.40 - acoustic.percussiveness) * 0.14).coerceIn(-0.08, 0.06) +
+                        ((0.35 - acoustic.roughness) * 0.10).coerceIn(-0.06, 0.05)
+                TimeSlot.AFTERNOON -> ((acoustic.percussiveness - 0.35) * 0.08).coerceIn(-0.04, 0.05)
+                else -> 0.0
+            }
         } else {
             val calm = features.genres.any { it in CALM_GENRES } || features.language == LanguageHint.INSTRUMENTAL
             val lively = features.genres.any { it in LIVELY_GENRES }
@@ -420,7 +428,8 @@ internal class RecommendationEngine(
         recent2Genres: Set<String>,
         acousticVector: AcousticVector?,
         currentAcoustic: AcousticVector?,
-        acousticWeight: Double
+        acousticWeight: Double,
+        moodCalibration: AcousticMoodCalibration = AcousticMoodCalibration.DEFAULT
     ): ScoredCandidate {
         var artistSim = 0.0
         for (idx in features.artists.indices) {
@@ -553,7 +562,16 @@ internal class RecommendationEngine(
             else -> "随心推荐"
         }
 
-        val totalScore = combinedSim + modeBias + slotBias - negArtist - negGenre - selfSkipPenalty - diversityPenalty
+        val moodCentrality = if (
+            channel is FmChannel.Category &&
+            channel.dimension == ChannelDimension.MOOD &&
+            acousticVector != null
+        ) {
+            val mood = AcousticMood.fromKey(channel.id.removePrefix("mood:"))
+            if (mood != null) mood.score(acousticVector, moodCalibration, features) * 0.45 else 0.0
+        } else 0.0
+
+        val totalScore = combinedSim + modeBias + slotBias + moodCentrality - negArtist - negGenre - selfSkipPenalty - diversityPenalty
         return ScoredCandidate(totalScore, reason)
     }
 
@@ -592,7 +610,11 @@ internal class RecommendationEngine(
         val energyDiff = abs(a.energy - b.energy).toDouble()
         val brightDiff = abs(a.brightness - b.brightness).toDouble()
         val dynDiff = abs(a.dynamicRange - b.dynamicRange).toDouble()
-        val dist = bpmDist * 0.30 + energyDiff * 0.30 + brightDiff * 0.22 + dynDiff * 0.18
+        val percDiff = abs(a.percussiveness - b.percussiveness).toDouble()
+        val pulseDiff = abs(a.pulseClarity - b.pulseClarity).toDouble()
+        val roughDiff = abs(a.roughness - b.roughness).toDouble()
+        val dist = bpmDist * 0.22 + energyDiff * 0.18 + brightDiff * 0.15 + dynDiff * 0.10 +
+            percDiff * 0.15 + pulseDiff * 0.10 + roughDiff * 0.10
         return (1.0 - dist).coerceIn(0.0, 1.0)
     }
 

@@ -25,12 +25,21 @@ internal data class AcousticMoodCalibration(
     val brightLo: Float,
     val brightHi: Float,
     val dynLo: Float,
-    val dynHi: Float
+    val dynHi: Float,
+    val pulseLo: Float = 0.18f,
+    val pulseHi: Float = 0.72f,
+    val percLo: Float = 0.18f,
+    val percHi: Float = 0.68f,
+    val roughLo: Float = 0.08f,
+    val roughHi: Float = 0.38f
 ) {
     fun normBpm(v: Float): Float = norm(v, bpmLo, bpmHi)
     fun normEnergy(v: Float): Float = norm(v, energyLo, energyHi)
     fun normBright(v: Float): Float = norm(v, brightLo, brightHi)
     fun normDyn(v: Float): Float = norm(v, dynLo, dynHi)
+    fun normPulse(v: Float): Float = norm(v, pulseLo, pulseHi)
+    fun normPerc(v: Float): Float = norm(v, percLo, percHi)
+    fun normRough(v: Float): Float = norm(v, roughLo, roughHi)
 
     private fun norm(v: Float, lo: Float, hi: Float): Float {
         val span = (hi - lo).coerceAtLeast(1e-4f)
@@ -43,7 +52,10 @@ internal data class AcousticMoodCalibration(
             bpmLo = 72f, bpmHi = 148f,
             energyLo = 0.48f, energyHi = 0.82f,
             brightLo = 0.38f, brightHi = 0.66f,
-            dynLo = 0.32f, dynHi = 0.70f
+            dynLo = 0.32f, dynHi = 0.70f,
+            pulseLo = 0.18f, pulseHi = 0.72f,
+            percLo = 0.18f, percHi = 0.68f,
+            roughLo = 0.08f, roughHi = 0.38f
         )
 
         fun fromVectors(vectors: List<AcousticVector>): AcousticMoodCalibration {
@@ -53,6 +65,9 @@ internal data class AcousticMoodCalibration(
             val energies = FloatArray(n) { vectors[it].energy }.also { it.sort() }
             val brights = FloatArray(n) { vectors[it].brightness }.also { it.sort() }
             val dyns = FloatArray(n) { vectors[it].dynamicRange }.also { it.sort() }
+            val pulses = FloatArray(n) { vectors[it].pulseClarity }.also { it.sort() }
+            val percs = FloatArray(n) { vectors[it].percussiveness }.also { it.sort() }
+            val roughs = FloatArray(n) { vectors[it].roughness }.also { it.sort() }
             val loIdx = ((n - 1) * 0.15).toInt()
             val hiIdx = ((n - 1) * 0.85).toInt()
             fun pickRange(arr: FloatArray, defLo: Float, defHi: Float, minSpread: Float): Pair<Float, Float> {
@@ -64,7 +79,10 @@ internal data class AcousticMoodCalibration(
             val (eLo, eHi) = pickRange(energies, DEFAULT.energyLo, DEFAULT.energyHi, 0.08f)
             val (brLo, brHi) = pickRange(brights, DEFAULT.brightLo, DEFAULT.brightHi, 0.06f)
             val (dLo, dHi) = pickRange(dyns, DEFAULT.dynLo, DEFAULT.dynHi, 0.08f)
-            return AcousticMoodCalibration(bLo, bHi, eLo, eHi, brLo, brHi, dLo, dHi)
+            val (pcLo, pcHi) = pickRange(pulses, DEFAULT.pulseLo, DEFAULT.pulseHi, 0.08f)
+            val (prLo, prHi) = pickRange(percs, DEFAULT.percLo, DEFAULT.percHi, 0.08f)
+            val (rgLo, rgHi) = pickRange(roughs, DEFAULT.roughLo, DEFAULT.roughHi, 0.06f)
+            return AcousticMoodCalibration(bLo, bHi, eLo, eHi, brLo, brHi, dLo, dHi, pcLo, pcHi, prLo, prHi, rgLo, rgHi)
         }
     }
 }
@@ -75,27 +93,109 @@ internal enum class AcousticMood(val key: String, val label: String) {
     ENERGETIC("energetic", "高能活力"),
     LATE_NIGHT("late_night", "深夜静谧");
 
-    fun matches(
+    fun score(
         v: AcousticVector,
-        calibration: AcousticMoodCalibration = AcousticMoodCalibration.DEFAULT
-    ): Boolean {
+        calibration: AcousticMoodCalibration = AcousticMoodCalibration.DEFAULT,
+        features: TrackFeatures? = null
+    ): Float {
         val nb = calibration.normBpm(v.bpm)
         val ne = calibration.normEnergy(v.energy)
         val nbr = calibration.normBright(v.brightness)
         val nd = calibration.normDyn(v.dynamicRange)
-        val calm = 0.35f * (1f - nb) + 0.30f * (1f - ne) + 0.20f * (1f - nbr) + 0.15f * nd
-        val arousal = 0.35f * ne + 0.30f * nb + 0.25f * nbr + 0.10f * (1f - nd)
-        val night = 0.40f * (1f - nbr) + 0.30f * (1f - ne) + 0.20f * (1f - nb) + 0.10f * nd
+        val nPulse = calibration.normPulse(v.pulseClarity)
+        val nPerc = calibration.normPerc(v.percussiveness)
+        val nRough = calibration.normRough(v.roughness)
+        // 基于曲库相对分位 nPulse 计算节拍置信度，仅弱化真正无鼓曲目的假高 BPM
+        val beatConf = ((nPulse - 0.05f) / 0.30f).coerceIn(0f, 1f)
+        val effNb = nb * beatConf + 0.25f * (1f - beatConf)
+        val prior = metadataPrior(features, this)
+        val raw = when (this) {
+            ENERGETIC -> 0.30f * nPerc + 0.24f * effNb + 0.20f * nRough + 0.14f * ne + 0.12f * nbr
+            UPBEAT -> {
+                val tempoBell = (1f - kotlin.math.abs(effNb - 0.56f) / 0.42f).coerceIn(0f, 1f)
+                0.34f * nPulse + 0.26f * tempoBell + 0.22f * nbr + 0.12f * nPerc + 0.06f * (1f - nRough)
+            }
+            CHILL -> 0.32f * (1f - nPerc) + 0.26f * (1f - effNb) + 0.22f * (1f - nRough) + 0.20f * nd
+            LATE_NIGHT -> 0.36f * (1f - nbr) + 0.22f * (1f - nRough) + 0.22f * (1f - ne) + 0.20f * (1f - nPerc)
+        }
+        return (raw + prior).coerceIn(0f, 1f)
+    }
+
+    fun matches(
+        v: AcousticVector,
+        calibration: AcousticMoodCalibration = AcousticMoodCalibration.DEFAULT,
+        features: TrackFeatures? = null
+    ): Boolean {
+        val nb = calibration.normBpm(v.bpm)
+        val ne = calibration.normEnergy(v.energy)
+        val nbr = calibration.normBright(v.brightness)
+        val nPulse = calibration.normPulse(v.pulseClarity)
+        val nPerc = calibration.normPerc(v.percussiveness)
+        val nRough = calibration.normRough(v.roughness)
+        val beatConf = ((nPulse - 0.05f) / 0.30f).coerceIn(0f, 1f)
+        val effNb = nb * beatConf + 0.25f * (1f - beatConf)
+        val sEn = ENERGETIC.score(v, calibration, features)
+        val sUp = UPBEAT.score(v, calibration, features)
+        val sCh = CHILL.score(v, calibration, features)
+        val sLn = LATE_NIGHT.score(v, calibration, features)
         return when (this) {
-            CHILL -> calm >= 0.60f && nb <= 0.55f && ne <= 0.65f
-            LATE_NIGHT -> night >= 0.62f && nbr <= 0.45f && ne <= 0.58f
-            ENERGETIC -> arousal >= 0.72f && (ne >= 0.55f || nb >= 0.65f)
-            UPBEAT -> nb in 0.28f..0.85f && nbr >= 0.35f && ne in 0.25f..0.84f &&
-                calm < 0.60f && arousal < 0.76f
+            ENERGETIC -> nPerc >= 0.44f && (effNb >= 0.42f || nRough >= 0.55f) && ne >= 0.12f &&
+                sEn >= 0.60f && sEn > maxOf(sCh, sLn)
+            UPBEAT -> nPulse >= 0.38f && effNb in 0.28f..0.82f && nbr >= 0.32f && ne >= 0.22f &&
+                sUp >= 0.56f && sUp > maxOf(sCh, sLn) && sUp >= sEn - 0.04f
+            CHILL -> nPerc <= 0.48f && effNb <= 0.52f && nRough <= 0.52f &&
+                sCh >= 0.58f && sCh > maxOf(sEn, sUp)
+            LATE_NIGHT -> nbr <= 0.40f && nRough <= 0.46f && ne <= 0.54f && nPerc <= 0.46f &&
+                effNb <= 0.54f && sLn >= 0.60f && sLn > maxOf(sEn, sUp)
         }
     }
 
     companion object {
+        private val CALM_GENRES = setOf("民谣", "古典", "纯音乐", "爵士", "原声音乐")
+        private val HIGH_ENERGY_GENRES = setOf("摇滚", "电子", "说唱", "舞曲")
+        private val GROOVE_GENRES = setOf(
+            "R&B", "舞曲", "电子", "流行", "国语流行", "粤语流行", "欧美流行", "日语流行", "韩语流行"
+        )
+
+        private fun metadataPrior(features: TrackFeatures?, mood: AcousticMood): Float {
+            if (features == null) return 0f
+            val genres = features.genres
+            val isInstrumental = features.language == LanguageHint.INSTRUMENTAL
+            val hasHighEnergy = genres.any { it in HIGH_ENERGY_GENRES }
+            val hasCalm = isInstrumental || genres.any { it in CALM_GENRES }
+            val hasGroove = genres.any { it in GROOVE_GENRES }
+            val isStrictCalm = isInstrumental || "古典" in genres || "纯音乐" in genres
+            val base = when (mood) {
+                ENERGETIC -> when {
+                    hasHighEnergy -> 0.08f
+                    hasCalm -> -0.12f
+                    else -> 0f
+                }
+                CHILL -> when {
+                    hasHighEnergy -> -0.12f
+                    hasCalm -> 0.08f
+                    else -> 0f
+                }
+                LATE_NIGHT -> when {
+                    hasHighEnergy -> -0.14f
+                    hasCalm || "R&B" in genres -> 0.07f
+                    else -> 0f
+                }
+                UPBEAT -> when {
+                    isStrictCalm && !hasGroove -> -0.10f
+                    hasGroove && !isStrictCalm -> 0.05f
+                    else -> 0f
+                }
+            }
+            val cueAdj = when (mood) {
+                ENERGETIC -> features.moodCue * 0.05f
+                UPBEAT -> if (features.moodCue > 0) 0.04f else if (features.moodCue < 0) -0.04f else 0f
+                CHILL -> -features.moodCue * 0.05f
+                LATE_NIGHT -> -features.moodCue * 0.05f
+            }
+            return (base + cueAdj).coerceIn(-0.14f, 0.12f)
+        }
+
         fun fromKey(key: String): AcousticMood? = entries.firstOrNull { it.key == key }
     }
 }
@@ -233,7 +333,10 @@ internal data class AcousticVector(
     val bpm: Float,
     val energy: Float,
     val brightness: Float,
-    val dynamicRange: Float
+    val dynamicRange: Float,
+    val pulseClarity: Float = 0.42f,
+    val percussiveness: Float = 0.38f,
+    val roughness: Float = 0.18f
 )
 
 internal data class TrackFeatures(
@@ -245,5 +348,6 @@ internal data class TrackFeatures(
     val decade: String?,
     val genres: Set<String>,
     val language: LanguageHint,
-    val durationMs: Long
+    val durationMs: Long,
+    val moodCue: Int = 0
 )

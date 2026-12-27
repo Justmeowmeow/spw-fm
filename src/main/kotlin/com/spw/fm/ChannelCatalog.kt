@@ -23,15 +23,15 @@ internal object ChannelCatalog {
 
         val calibration = computeMoodCalibration(snapshot, profile, acousticLookup)
         for (track in playable) {
+            val f = snapshot.featuresOf(track)
             val ac = acousticLookup(track.trackKey)
             if (ac != null) {
                 for (mood in AcousticMood.entries) {
-                    if (mood.matches(ac, calibration)) {
+                    if (mood.matches(ac, calibration, f)) {
                         moodCounts[mood] = (moodCounts[mood] ?: 0) + 1
                     }
                 }
             }
-            val f = snapshot.featuresOf(track)
             if (f.language != LanguageHint.OTHER && f.language != LanguageHint.INSTRUMENTAL) {
                 langCounts[f.language.displayName] = (langCounts[f.language.displayName] ?: 0) + 1
             }
@@ -158,7 +158,7 @@ internal object ChannelCatalog {
                         val moodKey = channel.id.removePrefix("mood:")
                         val mood = AcousticMood.fromKey(moodKey) ?: return false
                         val ac = acousticLookup(track.trackKey) ?: return false
-                        mood.matches(ac, moodCalibration)
+                        mood.matches(ac, moodCalibration, f)
                     }
                     ChannelDimension.LANGUAGE -> f.language.displayName == channel.name
                     ChannelDimension.GENRE -> channel.name in f.genres
