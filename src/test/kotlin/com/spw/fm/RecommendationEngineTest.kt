@@ -259,4 +259,29 @@ class RecommendationEngineTest {
         )
         assertTrue(nightCalm > nightLoud)
     }
+
+    @Test
+    fun `mood channel prioritizes quintessential tracks over borderline ones`() {
+        val core = FmTrack("core", "夜曲", "歌手甲", "专辑A", "歌手甲", "D:/core.flac", 2019, "纯音乐", 210_000L)
+        val edge = FmTrack("edge", "边缘曲", "歌手乙", "专辑B", "歌手乙", "D:/edge.flac", 2019, "流行", 210_000L)
+        val snap = LibrarySnapshot(listOf(core, edge))
+        val vectors = mapOf(
+            core.trackKey to AcousticVector(bpm = 70f, energy = 0.25f, brightness = 0.28f, dynamicRange = 0.65f, pulseClarity = 0.14f, percussiveness = 0.10f, roughness = 0.08f),
+            edge.trackKey to AcousticVector(bpm = 108f, energy = 0.64f, brightness = 0.49f, dynamicRange = 0.45f, pulseClarity = 0.40f, percussiveness = 0.40f, roughness = 0.20f)
+        )
+        val engine = RecommendationEngine(clock = { 1_000_000L }, random = Random(21))
+        val lateNight = FmChannel.Category("mood:late_night", "深夜静谧", ChannelDimension.MOOD)
+        val coreHits = (1..100).count {
+            engine.pickNext(
+                snapshot = snap,
+                channel = lateNight,
+                mode = FmMode.DEFAULT,
+                profile = TasteProfileSnapshot(),
+                recentTrackKeys = emptyList(),
+                currentTrackKey = null,
+                acousticLookup = { vectors[it] }
+            )?.id == "core"
+        }
+        assertTrue(coreHits >= 60, "Expected quintessential late-night track to dominate, got $coreHits/100")
+    }
 }

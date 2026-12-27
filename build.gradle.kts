@@ -10,7 +10,7 @@ plugins {
     alias(libs.plugins.spw.workshop)
 }
 
-val pluginVersion = "0.1.0"
+val pluginVersion = "0.1.1"
 
 group = "com.spw.fm"
 version = pluginVersion

@@ -24,6 +24,12 @@ internal object TrackKeyRules {
     private val INSTRUMENTAL_KEYWORDS = listOf(
         "instrumental", "ost", "soundtrack", "伴奏", "纯音乐", "钢琴", "piano solo", "bgm", "off vocal"
     )
+    private val CALM_MOOD_CUES = listOf(
+        "unplugged", "acoustic", "piano ver", "钢琴版", "纯音乐", "轻音乐", "lullaby", "摇篮曲", "晚安", "催眠", "ambient"
+    )
+    private val ENERGETIC_MOOD_CUES = listOf(
+        "remix", "club mix", "dj版", "dj ", "hardstyle", "dubstep", "heavy metal", "重金属", "电音"
+    )
     private val GENRE_ALIASES: Map<String, String> = mapOf(
         "mandarinpop" to "国语流行", "mandarin pop" to "国语流行", "mandopop" to "国语流行", "mando-pop" to "国语流行",
         "国语流行" to "国语流行", "华语流行" to "国语流行", "中文流行" to "国语流行",
@@ -129,6 +135,13 @@ internal object TrackKeyRules {
             hasLatin -> LanguageHint.WESTERN
             else -> LanguageHint.OTHER
         }
+    }
+
+    fun inferMoodCue(title: String, album: String): Int {
+        val text = "$title $album".lowercase(Locale.ROOT)
+        if (CALM_MOOD_CUES.any { text.contains(it) }) return -1
+        if (ENERGETIC_MOOD_CUES.any { text.contains(it) }) return 1
+        return 0
     }
 
     fun decadeLabel(year: Int): String? = when (year) {

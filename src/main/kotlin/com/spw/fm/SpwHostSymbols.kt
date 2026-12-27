@@ -91,6 +91,7 @@ internal object SpwHostSymbols {
     const val STATE_FLOW_CLASS = "kotlinx.coroutines.flow.StateFlow"
     const val PLAYBACK_MONITOR_CLASS = "com.xuncorp.voxzen.service.PlaybackMonitor"
     const val PLAYBACK_PROGRESS_METHOD = "getProgress"
+    const val PLAYBACK_IS_PLAYING_METHOD = "isPlaying"
     const val PISCES_PROGRESS_CLASS = "com.xuncorp.pisces.\u0794\$\u0528"
     const val PISCES_PROGRESS_POSITION_METHOD = "\u037F"
     const val PISCES_PROGRESS_DURATION_METHOD = "\u0528"

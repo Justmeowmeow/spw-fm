@@ -72,13 +72,19 @@ internal class AcousticIndexStore(
                 obj.put("fail", true)
             } else {
                 val v = entry.vector
-                if (!v.bpm.isFinite() || !v.energy.isFinite() || !v.brightness.isFinite() || !v.dynamicRange.isFinite()) {
+                if (!v.bpm.isFinite() || !v.energy.isFinite() || !v.brightness.isFinite() ||
+                    !v.dynamicRange.isFinite() || !v.pulseClarity.isFinite() ||
+                    !v.percussiveness.isFinite() || !v.roughness.isFinite()
+                ) {
                     continue
                 }
                 obj.put("bpm", round2(v.bpm))
                     .put("en", round3(v.energy))
                     .put("br", round3(v.brightness))
                     .put("dr", round3(v.dynamicRange))
+                    .put("pc", round3(v.pulseClarity))
+                    .put("pr", round3(v.percussiveness))
+                    .put("rg", round3(v.roughness))
             }
             entriesObj.put(key, obj)
         }
@@ -109,7 +115,12 @@ internal class AcousticIndexStore(
             val en = item.optDouble("en", Double.NaN).toFloat()
             val br = item.optDouble("br", Double.NaN).toFloat()
             val dr = item.optDouble("dr", Double.NaN).toFloat()
-            if (!bpm.isFinite() || !en.isFinite() || !br.isFinite() || !dr.isFinite()) continue
+            val pc = item.optDouble("pc", 0.42).toFloat()
+            val pr = item.optDouble("pr", 0.38).toFloat()
+            val rg = item.optDouble("rg", 0.18).toFloat()
+            if (!bpm.isFinite() || !en.isFinite() || !br.isFinite() || !dr.isFinite() ||
+                !pc.isFinite() || !pr.isFinite() || !rg.isFinite()
+            ) continue
             map[key] = AcousticCacheEntry(
                 fileSizeBytes = sz,
                 lastModifiedMs = mt,
@@ -117,7 +128,10 @@ internal class AcousticIndexStore(
                     bpm = bpm.coerceIn(StreamingAcousticAnalyzer.MIN_BPM, StreamingAcousticAnalyzer.MAX_BPM),
                     energy = en.coerceIn(0f, 1f),
                     brightness = br.coerceIn(0f, 1f),
-                    dynamicRange = dr.coerceIn(0f, 1f)
+                    dynamicRange = dr.coerceIn(0f, 1f),
+                    pulseClarity = pc.coerceIn(0f, 1f),
+                    percussiveness = pr.coerceIn(0f, 1f),
+                    roughness = rg.coerceIn(0f, 1f)
                 ),
                 failed = false
             )
@@ -130,6 +144,6 @@ internal class AcousticIndexStore(
 
     companion object {
         const val SCHEMA_VERSION = 1
-        const val ALGO_VERSION = 3
+        const val ALGO_VERSION = 5
     }
 }

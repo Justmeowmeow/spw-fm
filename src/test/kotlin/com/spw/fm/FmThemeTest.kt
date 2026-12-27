@@ -242,4 +242,32 @@ class FmThemeTest {
             }
         }
     }
+
+    @Test
+    fun `rememberHostScreenTopPadding matches native BasicScreenDefaults ContentPadding`() {
+        registerSkikoComposeImplementation()
+        var observed: androidx.compose.ui.unit.Dp? = null
+        var expected: androidx.compose.ui.unit.Dp? = null
+        FrameRecomposer(Dispatchers.Unconfined).use { frames ->
+            CanvasLayersComposeScene(
+                frameRecomposer = frames,
+                density = Density(1f),
+                size = IntSize(400, 200)
+            ).use { scene ->
+                scene.setContent {
+                    SaltTheme(configs = SaltConfigs.default(isDarkTheme = true)) {
+                        @OptIn(com.moriafly.salt.ui.UnstableSaltUiApi::class)
+                        expected = com.moriafly.salt.ui.screen.BasicScreenDefaults.ContentPadding.calculateTopPadding()
+                        observed = rememberHostScreenTopPadding()
+                    }
+                }
+                frames.performFrame(16_000_000L)
+                scene.measureAndLayout()
+                Surface.makeRasterN32Premul(400, 200).use { surface ->
+                    scene.draw(surface.canvas.asComposeCanvas())
+                }
+            }
+        }
+        assertEquals(requireNotNull(expected), requireNotNull(observed))
+    }
 }

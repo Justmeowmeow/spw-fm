@@ -1,10 +1,11 @@
 package com.spw.fm
 
 import kotlin.math.PI
-import kotlin.math.asin
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.log10
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 internal interface AcousticStreamExtractor {
@@ -13,10 +14,11 @@ internal interface AcousticStreamExtractor {
 }
 
 /**
- * 固定内存预算的流式声学特征分析器（纯 JVM，零宿主依赖）。
- * - 20ms（50 Hz）分帧，内置 250 Hz 一阶 IIR 低/高频分带，支持多窗口 seek 边界隔离（[beginSegment]）。
- * - 能量采用活动帧对数 dBFS；明暗度通过差分/过零频率映射消除采样率差异；动态范围融合 LRA(P90-P10) 与峰值因数。
- * - 节拍采用多频带对数通量 + 局部均值扣除 + 分段自相关 + 谐波增强 + 抛物线亚帧插值。
+ * 固定内存预算的流式声学特征分析器（纯 JVM，零宿主依赖，零逐帧堆分配）。
+ * - 20ms（50 Hz）分帧 + 原地 Radix-2 512 点 Hann 窗 FFT，支持 Hi-Res 自动降采样（44.1/48/96/192 kHz 一致）。
+ * - 能量采用活动帧对数 dBFS；明暗度融合频谱质心与 85% 滚降频率；粗糙度采用频谱平坦度（Spectral Flatness）。
+ * - 打击感与节拍清晰度均来自绕开人声主频段的 FFT 分频带起音通量（40–220 Hz 底鼓 + 2–8 kHz 军鼓/镲片），
+ *   不受母带响度差异和持续人声/和弦掩蔽。
  */
 internal class StreamingAcousticAnalyzer(
     private val sampleRate: Int,
@@ -29,41 +31,48 @@ internal class StreamingAcousticAnalyzer(
 
     private val frameSamples = (sampleRate / FRAMES_PER_SEC).coerceAtLeast(1)
     private val frameDurationSec = frameSamples.toDouble() / sampleRate.toDouble()
-    private val lpAlpha = (1.0 - exp(-2.0 * PI * CROSSOVER_HZ / sampleRate)).coerceIn(0.0, 1.0)
+    private val fftStride = (sampleRate / 48_000).coerceAtLeast(1)
+    private val effSampleRate = sampleRate.toDouble() / fftStride.toDouble()
+    private val binHz = effSampleRate / FFT_SIZE.toDouble()
 
     private val frameRms = FloatArray(MAX_FRAMES)
-    private val lowRms = FloatArray(MAX_FRAMES)
-    private val highRms = FloatArray(MAX_FRAMES)
+    private val frameBeatFlux = FloatArray(MAX_FRAMES)
     private val segmentIds = ByteArray(MAX_FRAMES)
+
+    // 复用 FFT 工作缓冲，避免逐帧 GC 分配
+    private val fftBuf = FloatArray(FFT_SIZE)
+    private val fftRe = DoubleArray(FFT_SIZE)
+    private val fftIm = DoubleArray(FFT_SIZE)
+    private val prevLogMag = FloatArray(FFT_HALF + 1)
 
     private var currentSegmentId: Int = 0
     private var frameCount = 0
     private var samplesInFrame = 0
     private var frameFullSumSq = 0.0
-    private var frameLowSumSq = 0.0
-    private var frameHighSumSq = 0.0
+    private var fftFill = 0
+    private var stridePos = 0
+    private var hasPrevSpectrum = false
+    private var runningRms = 0.0
 
     private var sampleCount = 0L
     private var sumSq = 0.0
-    private var diffSqSum = 0.0
-    private var zeroCrossings = 0L
     private var peakAbs = 0.0
-    private var prevSample = 0.0
-    private var hasPrev = false
-    private var lpState = 0.0
 
-    /** 在不连续的 seek 采样窗口之间调用，隔离滤波器与帧差分状态避免伪瞬态。 */
+    private var centroidWeightedSum = 0.0
+    private var rolloffWeightedSum = 0.0
+    private var flatnessWeightedSum = 0.0
+    private var spectralWeightSum = 0.0
+
+    /** 在不连续的 seek 采样窗口之间调用，隔离频谱差分与帧边界避免伪瞬态。 */
     fun beginSegment() {
         if (samplesInFrame >= frameSamples / 2 && frameCount < MAX_FRAMES) {
             commitCurrentFrame()
         }
         samplesInFrame = 0
         frameFullSumSq = 0.0
-        frameLowSumSq = 0.0
-        frameHighSumSq = 0.0
-        hasPrev = false
-        prevSample = 0.0
-        lpState = 0.0
+        fftFill = 0
+        stridePos = 0
+        hasPrevSpectrum = false
         currentSegmentId = (currentSegmentId + 1) and 0x7F
     }
 
@@ -88,21 +97,10 @@ internal class StreamingAcousticAnalyzer(
             sumSq += sq
             frameFullSumSq += sq
 
-            lpState += lpAlpha * (mono - lpState)
-            val hp = mono - lpState
-            frameLowSumSq += lpState * lpState
-            frameHighSumSq += hp * hp
-
-            if (hasPrev) {
-                val diff = mono - prevSample
-                diffSqSum += diff * diff
-                if ((mono >= 0.0 && prevSample < 0.0) || (mono < 0.0 && prevSample >= 0.0)) {
-                    zeroCrossings++
-                }
-            } else {
-                hasPrev = true
+            if (stridePos % fftStride == 0 && fftFill < FFT_SIZE) {
+                fftBuf[fftFill++] = mono.toFloat()
             }
-            prevSample = mono
+            stridePos++
             sampleCount++
             samplesInFrame++
 
@@ -112,8 +110,8 @@ internal class StreamingAcousticAnalyzer(
                 }
                 samplesInFrame = 0
                 frameFullSumSq = 0.0
-                frameLowSumSq = 0.0
-                frameHighSumSq = 0.0
+                fftFill = 0
+                stridePos = 0
             }
 
             i += frameStride
@@ -136,38 +134,161 @@ internal class StreamingAcousticAnalyzer(
         val dbfs = 20.0 * log10(activeRms.coerceAtLeast(1e-6))
         val energy = ((dbfs + 36.0) / 32.0).coerceIn(0.0, 1.0).toFloat()
 
-        val diffNorm = sqrt((diffSqSum / (4.0 * sumSq)).coerceIn(0.0, 1.0))
-        val diffFreqHz = (asin(diffNorm) / PI) * sampleRate
-        val zcrFreqHz = (zeroCrossings.toDouble() / sampleCount.toDouble()) * (sampleRate * 0.5)
-        val brightness = (logFreqNorm(diffFreqHz) * 0.70 + logFreqNorm(zcrFreqHz) * 0.30)
-            .coerceIn(0.0, 1.0)
-            .toFloat()
+        val brightness: Float
+        val roughness: Float
+        if (spectralWeightSum > 1e-9) {
+            val avgCentroidHz = centroidWeightedSum / spectralWeightSum
+            val avgRolloffHz = rolloffWeightedSum / spectralWeightSum
+            val avgFlatness = (flatnessWeightedSum / spectralWeightSum).coerceIn(0.0, 1.0)
+            brightness = (logFreqNorm(avgCentroidHz) * 0.65 + logFreqNorm(avgRolloffHz) * 0.35)
+                .coerceIn(0.0, 1.0)
+                .toFloat()
+            roughness = (ln(1.0 + 25.0 * avgFlatness) / LOG_FLATNESS_SPAN)
+                .coerceIn(0.0, 1.0)
+                .toFloat()
+        } else {
+            brightness = 0.5f
+            roughness = 0.0f
+        }
 
         val lraNorm = computeLraNorm()
         val crestDb = 20.0 * log10((peakAbs / activeRms).coerceAtLeast(1.0))
         val crestNorm = ((crestDb - 3.0) / 18.0).coerceIn(0.0, 1.0)
         val dynamicRange = (lraNorm * 0.60 + crestNorm * 0.40).coerceIn(0.0, 1.0).toFloat()
 
-        val bpm = estimateBpm().coerceIn(MIN_BPM, MAX_BPM)
+        val percussiveness = computePercussiveness(activeRms)
+        val (rawBpm, pulseClarity) = estimateTempoAndClarity()
+        val bpm = rawBpm.coerceIn(MIN_BPM, MAX_BPM)
 
-        if (!bpm.isFinite() || !energy.isFinite() || !brightness.isFinite() || !dynamicRange.isFinite()) {
+        if (!bpm.isFinite() || !energy.isFinite() || !brightness.isFinite() ||
+            !dynamicRange.isFinite() || !pulseClarity.isFinite() ||
+            !percussiveness.isFinite() || !roughness.isFinite()
+        ) {
             return null
         }
         return AcousticVector(
             bpm = bpm,
             energy = energy,
             brightness = brightness,
-            dynamicRange = dynamicRange
+            dynamicRange = dynamicRange,
+            pulseClarity = pulseClarity,
+            percussiveness = percussiveness,
+            roughness = roughness
         )
     }
 
     private fun commitCurrentFrame() {
         val inv = 1.0 / samplesInFrame.toDouble()
-        frameRms[frameCount] = sqrt(frameFullSumSq * inv).toFloat()
-        lowRms[frameCount] = sqrt(frameLowSumSq * inv).toFloat()
-        highRms[frameCount] = sqrt(frameHighSumSq * inv).toFloat()
+        val rmsVal = sqrt(frameFullSumSq * inv).toFloat()
+        frameRms[frameCount] = rmsVal
         segmentIds[frameCount] = currentSegmentId.toByte()
+
+        // 零填充 + Hann 窗
+        for (i in 0 until FFT_SIZE) {
+            fftRe[i] = if (i < fftFill) fftBuf[i].toDouble() * HANN_WINDOW[i] else 0.0
+            fftIm[i] = 0.0
+        }
+        fftInPlace(fftRe, fftIm)
+
+        runningRms = if (runningRms <= 0.0) rmsVal.toDouble() else runningRms * 0.95 + rmsVal * 0.05
+        val scale = (runningRms * FFT_SIZE * 0.08).coerceAtLeast(1e-4)
+
+        var magSum = 0.0
+        var weightedFreqSum = 0.0
+        var totalPow10k = 0.0
+        var sfLogSum = 0.0
+        var sfPowSum = 0.0
+        var sfCount = 0
+
+        var kickSum = 0.0
+        var kickCount = 0
+        var highSum = 0.0
+        var highCount = 0
+        var fullSum = 0.0
+        var fullCount = 0
+
+        for (k in 1..FFT_HALF) {
+            val freq = k * binHz
+            val re = fftRe[k]
+            val im = fftIm[k]
+            val power = re * re + im * im
+            val mag = sqrt(power)
+
+            if (rmsVal >= ACTIVE_FRAME_RMS) {
+                if (freq in 100.0..10_000.0) {
+                    magSum += mag
+                    weightedFreqSum += mag * freq
+                    totalPow10k += power
+                }
+                if (freq in 250.0..8_000.0) {
+                    val pSafe = power + 1e-12
+                    sfLogSum += ln(pSafe)
+                    sfPowSum += pSafe
+                    sfCount++
+                }
+            }
+
+            val logMag = ln(1.0 + 10.0 * (mag / scale)).toFloat()
+            if (hasPrevSpectrum && freq in 40.0..8_000.0) {
+                val diff = (logMag - prevLogMag[k]).coerceAtLeast(0f).toDouble()
+                fullSum += diff
+                fullCount++
+                if (freq <= 220.0) {
+                    kickSum += diff
+                    kickCount++
+                } else if (freq >= 2_000.0) {
+                    highSum += diff
+                    highCount++
+                }
+            }
+            prevLogMag[k] = logMag
+        }
+
+        if (rmsVal >= ACTIVE_FRAME_RMS && magSum > 1e-9 && totalPow10k > 1e-12) {
+            val centroidHz = weightedFreqSum / magSum
+            val targetPow = totalPow10k * 0.85
+            var cumPow = 0.0
+            var rolloffHz = 10_000.0
+            for (k in 1..FFT_HALF) {
+                val freq = k * binHz
+                if (freq < 100.0) continue
+                if (freq > 10_000.0) break
+                val re = fftRe[k]
+                val im = fftIm[k]
+                val p = re * re + im * im
+                val nextCum = cumPow + p
+                if (nextCum >= targetPow) {
+                    val frac = if (p > 1e-18) ((targetPow - cumPow) / p).coerceIn(0.0, 1.0) else 0.0
+                    rolloffHz = ((k - 1) + frac) * binHz
+                    break
+                }
+                cumPow = nextCum
+            }
+            val w = rmsVal.toDouble()
+            centroidWeightedSum += centroidHz * w
+            rolloffWeightedSum += rolloffHz * w
+            if (sfCount > 0) {
+                val geoMean = exp(sfLogSum / sfCount)
+                val arithMean = sfPowSum / sfCount
+                val sf = (geoMean / arithMean).coerceIn(0.0, 1.0)
+                flatnessWeightedSum += sf * w
+            }
+            spectralWeightSum += w
+        }
+
+        val flux = if (hasPrevSpectrum) {
+            val kickMean = if (kickCount > 0) kickSum / kickCount else 0.0
+            val highMean = if (highCount > 0) highSum / highCount else 0.0
+            val fullMean = if (fullCount > 0) fullSum / fullCount else 0.0
+            (0.50 * kickMean + 0.35 * highMean + 0.15 * fullMean).toFloat()
+        } else {
+            0f
+        }
+        frameBeatFlux[frameCount] = flux
+        hasPrevSpectrum = true
         frameCount++
+        fftFill = 0
+        stridePos = 0
     }
 
     private fun computeActiveRms(fallbackRms: Double): Double {
@@ -203,33 +324,49 @@ internal class StreamingAcousticAnalyzer(
         return ((p90 - p10) / 20.0).coerceIn(0.0, 1.0)
     }
 
+    /** 基于绕开人声主频段的多频带 FFT 起音通量计算响度无关的瞬态打击感。 */
+    private fun computePercussiveness(activeRms: Double): Float {
+        val frameFloor = maxOf(ACTIVE_FRAME_RMS.toDouble(), activeRms * 0.12)
+        var count = 0
+        for (i in 1 until frameCount) {
+            if (segmentIds[i] == segmentIds[i - 1] && frameRms[i] >= frameFloor) {
+                count++
+            }
+        }
+        if (count < 4) return 0f
+        val vals = FloatArray(count)
+        var sum = 0.0
+        var idx = 0
+        for (i in 1 until frameCount) {
+            if (segmentIds[i] == segmentIds[i - 1] && frameRms[i] >= frameFloor) {
+                val v = frameBeatFlux[i]
+                vals[idx++] = v
+                sum += v
+            }
+        }
+        vals.sort()
+        val meanFlux = sum / count
+        val p85Flux = vals[((count - 1) * 0.85).toInt()].toDouble()
+        val meanNorm = (meanFlux / 0.14).coerceIn(0.0, 1.0)
+        val peakNorm = (p85Flux / 0.34).coerceIn(0.0, 1.0)
+        return (0.45 * meanNorm + 0.55 * peakNorm).coerceIn(0.0, 1.0).toFloat()
+    }
+
     private fun logFreqNorm(hz: Double): Double {
         val clamped = hz.coerceIn(BRIGHTNESS_MIN_HZ, BRIGHTNESS_MAX_HZ)
         return (ln(clamped / BRIGHTNESS_MIN_HZ) / LOG_FREQ_SPAN).coerceIn(0.0, 1.0)
     }
 
-    private fun estimateBpm(): Float {
-        if (frameCount < 60) return DEFAULT_BPM
+    private fun estimateTempoAndClarity(): Pair<Float, Float> {
+        if (frameCount < 60) return DEFAULT_BPM to 0f
 
-        val rawFlux = FloatArray(frameCount)
-        var prevLowLog = ln(1.0 + 12.0 * lowRms[0])
-        var prevHighLog = ln(1.0 + 12.0 * highRms[0])
         var maxFlux = 0f
-
         for (i in 1 until frameCount) {
-            val lowLog = ln(1.0 + 12.0 * lowRms[i])
-            val highLog = ln(1.0 + 12.0 * highRms[i])
-            if (segmentIds[i] == segmentIds[i - 1]) {
-                val dl = (lowLog - prevLowLog).coerceAtLeast(0.0)
-                val dh = (highLog - prevHighLog).coerceAtLeast(0.0)
-                val flux = (0.60 * dl + 0.40 * dh).toFloat()
-                rawFlux[i] = flux
-                if (flux > maxFlux) maxFlux = flux
+            if (segmentIds[i] == segmentIds[i - 1] && frameBeatFlux[i] > maxFlux) {
+                maxFlux = frameBeatFlux[i]
             }
-            prevLowLog = lowLog
-            prevHighLog = highLog
         }
-        if (maxFlux <= 1e-4f) return DEFAULT_BPM
+        if (maxFlux <= 0.01f) return DEFAULT_BPM to 0f
 
         // 局部 11 帧均值扣除并半波整流（严格同分段），突出瞬态起音峰
         val onset = FloatArray(frameCount)
@@ -243,27 +380,27 @@ internal class StreamingAcousticAnalyzer(
             var cnt = 0
             for (j in left..right) {
                 if (segmentIds[j] == seg) {
-                    sum += rawFlux[j]
+                    sum += frameBeatFlux[j]
                     cnt++
                 }
             }
             val mean = if (cnt > 0) (sum / cnt).toFloat() else 0f
-            val valRect = (rawFlux[i] - mean).coerceAtLeast(0f)
+            val valRect = (frameBeatFlux[i] - mean).coerceAtLeast(0f)
             onset[i] = valRect
             if (valRect > maxOnset) maxOnset = valRect
         }
-        if (maxOnset <= 1e-5f) return DEFAULT_BPM
+        if (maxOnset <= 1e-4f) return DEFAULT_BPM to 0f
 
         for (i in 1 until frameCount) {
             val v = onset[i] / maxOnset
             onset[i] = v
             onsetEnergy += v * v
         }
-        if (onsetEnergy <= 0.15) return DEFAULT_BPM
+        if (onsetEnergy <= 0.15) return DEFAULT_BPM to 0f
 
         val minLag = (60.0 / (MAX_BPM * frameDurationSec)).toInt().coerceAtLeast(4)
         val maxLag = (60.0 / (MIN_BPM * frameDurationSec)).toInt().coerceAtMost(frameCount - 4)
-        if (minLag >= maxLag) return DEFAULT_BPM
+        if (minLag >= maxLag) return DEFAULT_BPM to 0f
 
         val maxCorrLag = (maxLag * 2).coerceAtMost(frameCount - 4)
         val corrArr = DoubleArray(maxCorrLag + 1)
@@ -298,7 +435,23 @@ internal class StreamingAcousticAnalyzer(
             }
         }
 
-        if (bestLag <= 0 || bestScore <= 1e-4) return DEFAULT_BPM
+        if (bestLag <= 0 || bestScore <= 1e-4) return DEFAULT_BPM to 0f
+
+        val corr0 = onsetEnergy / (frameCount - 1).coerceAtLeast(1).toDouble()
+        var corrSum = 0.0
+        var corrCount = 0
+        for (lag in minLag..maxLag) {
+            corrSum += corrArr[lag]
+            corrCount++
+        }
+        val avgCorr = if (corrCount > 0) corrSum / corrCount else 0.0
+        val peakCorr = corrArr[bestLag]
+        val rawClarity = (peakCorr / corr0.coerceAtLeast(1e-6)).coerceIn(0.0, 1.0)
+        val prominence = ((peakCorr - avgCorr) / (corr0 - avgCorr).coerceAtLeast(1e-6)).coerceIn(0.0, 1.0)
+        val onsetStrength = ((maxOnset - 0.015f) / 0.12f).coerceIn(0f, 1f)
+        val pulseClarity = ((0.65 * rawClarity + 0.35 * prominence) * onsetStrength)
+            .coerceIn(0.0, 1.0)
+            .toFloat()
 
         var refinedLag = bestLag.toDouble()
         if (bestLag in (minLag + 1) until maxLag) {
@@ -311,7 +464,44 @@ internal class StreamingAcousticAnalyzer(
                 refinedLag += shift
             }
         }
-        return (60.0 / (refinedLag * frameDurationSec)).toFloat()
+        val bpm = (60.0 / (refinedLag * frameDurationSec)).toFloat().coerceIn(MIN_BPM, MAX_BPM)
+        return bpm to pulseClarity
+    }
+
+    private fun fftInPlace(re: DoubleArray, im: DoubleArray) {
+        for (i in 0 until FFT_SIZE) {
+            val j = BIT_REV[i]
+            if (j > i) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+        var size = 2
+        while (size <= FFT_SIZE) {
+            val half = size shr 1
+            val step = FFT_SIZE / size
+            var start = 0
+            while (start < FFT_SIZE) {
+                var k = 0
+                var tw = 0
+                while (k < half) {
+                    val wr = TWIDDLE_COS[tw]
+                    val wi = TWIDDLE_SIN[tw]
+                    val even = start + k
+                    val odd = even + half
+                    val tr = wr * re[odd] - wi * im[odd]
+                    val ti = wr * im[odd] + wi * re[odd]
+                    re[odd] = re[even] - tr
+                    im[odd] = im[even] - ti
+                    re[even] += tr
+                    im[even] += ti
+                    k++
+                    tw += step
+                }
+                start += size
+            }
+            size = size shl 1
+        }
     }
 
     companion object {
@@ -320,11 +510,28 @@ internal class StreamingAcousticAnalyzer(
         const val MIN_BPM = 60f
         const val MAX_BPM = 190f
         const val DEFAULT_BPM = 105f
-        private const val CROSSOVER_HZ = 250.0
+        private const val FFT_SIZE = 512
+        private const val FFT_HALF = FFT_SIZE / 2
         private const val ACTIVE_FRAME_RMS = 0.003f
         private const val BRIGHTNESS_MIN_HZ = 200.0
         private const val BRIGHTNESS_MAX_HZ = 8000.0
         private val LOG_FREQ_SPAN = ln(BRIGHTNESS_MAX_HZ / BRIGHTNESS_MIN_HZ)
+        private val LOG_FLATNESS_SPAN = ln(26.0)
         private const val SILENCE_MEAN_SQ = 1e-7
+
+        private val HANN_WINDOW = FloatArray(FFT_SIZE) { i ->
+            (0.5 * (1.0 - cos(2.0 * PI * i / (FFT_SIZE - 1)))).toFloat()
+        }
+        private val BIT_REV = IntArray(FFT_SIZE) { i ->
+            var x = i
+            var r = 0
+            repeat(9) {
+                r = (r shl 1) or (x and 1)
+                x = x ushr 1
+            }
+            r
+        }
+        private val TWIDDLE_COS = DoubleArray(FFT_HALF) { k -> cos(-2.0 * PI * k / FFT_SIZE) }
+        private val TWIDDLE_SIN = DoubleArray(FFT_HALF) { k -> sin(-2.0 * PI * k / FFT_SIZE) }
     }
 }

@@ -10,6 +10,7 @@ local.properties
 # Local agent plugins and development/architecture docs (kept local, not committed to public GitHub)
 .agents/
 /AGENTS.md
+/ARCHITECTURE.md
 /CHANGELOG.md
 /docs/*.md
 /docs/*.html

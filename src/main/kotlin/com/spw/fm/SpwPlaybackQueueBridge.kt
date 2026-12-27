@@ -59,7 +59,7 @@ internal object SpwPlaybackQueueBridge {
     ): HostReadResult<FmPlaybackState> = playbackHostQuery("读取 SPW 播放状态") {
         val queue = readQueueSnapshot()
         val (posMs, progDurationMs) = readProgressOrFallback()
-        val playing = isPlayingProvider()
+        val playing = isPlayingProvider() || (readMonitorIsPlayingOrNull() == true)
         val durationMs = maxOf(durationMsProvider().coerceAtLeast(0L), progDurationMs)
         val (id, path) = if (queue.currentId.isNotBlank() || queue.currentPath.isNotBlank()) {
             queue.currentId to queue.currentPath
@@ -172,6 +172,23 @@ internal object SpwPlaybackQueueBridge {
             }
         }
         return posMs to durMs
+    }
+
+    private fun readMonitorIsPlayingOrNull(): Boolean? = try {
+        val monitor = Class.forName(SpwHostSymbols.PLAYBACK_MONITOR_CLASS)
+        val instance = monitor.getField("INSTANCE").get(null)
+        val stateFlowCls = Class.forName(SpwHostSymbols.STATE_FLOW_CLASS)
+        val flow = monitor.getMethod(SpwHostSymbols.PLAYBACK_IS_PLAYING_METHOD).invoke(instance)
+        stateFlowCls.getMethod("getValue").invoke(flow) as? Boolean
+    } catch (error: ReflectiveOperationException) {
+        FmLog.warnOnce("fm-playing-read", "无法读取当前播停状态流", error)
+        null
+    } catch (error: LinkageError) {
+        FmLog.warnOnce("fm-playing-link", "播停状态流接口不兼容", error)
+        null
+    } catch (error: ClassCastException) {
+        FmLog.warnOnce("fm-playing-cast", "播停状态流类型不匹配", error)
+        null
     }
 
     private fun readLyricsTimeOrZero(): Long = try {

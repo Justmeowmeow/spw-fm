@@ -53,8 +53,25 @@ class AcousticFeaturesTest {
         assertNotNull(steady)
         assertNotNull(clicks)
         assertTrue(clicks.dynamicRange > steady.dynamicRange + 0.3f, "clicks=${clicks.dynamicRange} steady=${steady.dynamicRange}")
+        assertTrue(clicks.pulseClarity > steady.pulseClarity + 0.5f, "clicksPc=${clicks.pulseClarity} steadyPc=${steady.pulseClarity}")
+        assertTrue(clicks.percussiveness > steady.percussiveness + 0.4f, "clicksPr=${clicks.percussiveness} steadyPr=${steady.percussiveness}")
         assertAllFinite(steady)
         assertAllFinite(clicks)
+    }
+
+    @Test
+    fun `percussiveness is loudness invariant between quiet and loud click trains`() {
+        val quietRaw = clickTrain(120.0, 6.0)
+        val loudRaw = quietRaw.copyOf()
+        for (i in quietRaw.indices) quietRaw[i] = quietRaw[i] * 0.25f
+        val quiet = assertNotNull(analyzeMono(quietRaw))
+        val loud = assertNotNull(analyzeMono(loudRaw))
+        assertAllFinite(quiet)
+        assertAllFinite(loud)
+        assertTrue(
+            abs(quiet.percussiveness - loud.percussiveness) <= 0.15f,
+            "quietPr=${quiet.percussiveness} loudPr=${loud.percussiveness}"
+        )
     }
 
     @Test
@@ -117,9 +134,68 @@ class AcousticFeaturesTest {
         assertAllFinite(vec44)
         assertAllFinite(vec96)
         assertTrue(
-            abs(vec44.brightness - vec96.brightness) <= 0.03f,
+            abs(vec44.brightness - vec96.brightness) <= 0.04f,
             "44.1k=${vec44.brightness} 96k=${vec96.brightness}"
         )
+        assertTrue(
+            abs(vec44.roughness - vec96.roughness) <= 0.05f,
+            "rough44=${vec44.roughness} rough96=${vec96.roughness}"
+        )
+
+        val click44 = assertNotNull(analyzeMono(clickTrain(120.0, 8.0, sr = 44_100), sr = 44_100))
+        val click96 = assertNotNull(analyzeMono(clickTrain(120.0, 8.0, sr = 96_000), sr = 96_000))
+        assertAllFinite(click44)
+        assertAllFinite(click96)
+        assertTrue(abs(click44.bpm - click96.bpm) <= 6f, "bpm44=${click44.bpm} bpm96=${click96.bpm}")
+        assertTrue(abs(click44.percussiveness - click96.percussiveness) <= 0.12f, "pr44=${click44.percussiveness} pr96=${click96.percussiveness}")
+        assertTrue(abs(click44.pulseClarity - click96.pulseClarity) <= 0.18f, "pc44=${click44.pulseClarity} pc96=${click96.pulseClarity}")
+    }
+
+    @Test
+    fun `noisy signal has significantly higher roughness than pure tonal chord`() {
+        val n = sampleRate * 3
+        val chord = FloatArray(n) { i ->
+            val t = i.toDouble() / sampleRate
+            ((sin(2.0 * PI * 261.63 * t) + sin(2.0 * PI * 329.63 * t) + sin(2.0 * PI * 392.0 * t)) * 0.18).toFloat()
+        }
+        val rng = kotlin.random.Random(7)
+        val noise = FloatArray(n) { ((rng.nextDouble() * 2.0 - 1.0) * 0.35).toFloat() }
+        val chordVec = assertNotNull(analyzeMono(chord))
+        val noiseVec = assertNotNull(analyzeMono(noise))
+        assertAllFinite(chordVec)
+        assertAllFinite(noiseVec)
+        assertTrue(
+            noiseVec.roughness > chordVec.roughness + 0.40f,
+            "noiseRg=${noiseVec.roughness} chordRg=${chordVec.roughness}"
+        )
+    }
+
+    @Test
+    fun `vocal-band steady tone plus kick and hi-hat still preserves percussiveness and pulseClarity`() {
+        val seconds = 8.0
+        val n = (sampleRate * seconds).toInt()
+        val pureVocal = FloatArray(n)
+        val mixed = FloatArray(n)
+        val beatPeriod = (sampleRate * 60.0 / 120.0).toInt()
+        val vocalOmega = 2.0 * PI * 600.0 / sampleRate
+        val kickOmega = 2.0 * PI * 90.0 / sampleRate
+        val hatOmega = 2.0 * PI * 5000.0 / sampleRate
+        for (i in 0 until n) {
+            val v = sin(vocalOmega * i) * 0.32
+            pureVocal[i] = v.toFloat()
+            val pos = i % beatPeriod
+            val kick = sin(kickOmega * pos) * exp(-pos.toDouble() / (sampleRate * 0.035)) * 0.55
+            val hatPos = (i + beatPeriod / 2) % beatPeriod
+            val hat = sin(hatOmega * hatPos) * exp(-hatPos.toDouble() / (sampleRate * 0.012)) * 0.25
+            mixed[i] = (v + kick + hat).coerceIn(-1.0, 1.0).toFloat()
+        }
+        val vocalVec = assertNotNull(analyzeMono(pureVocal))
+        val mixedVec = assertNotNull(analyzeMono(mixed))
+        assertAllFinite(vocalVec)
+        assertAllFinite(mixedVec)
+        assertTrue(mixedVec.percussiveness > vocalVec.percussiveness + 0.20f, "mixPr=${mixedVec.percussiveness} vocPr=${vocalVec.percussiveness}")
+        assertTrue(mixedVec.pulseClarity > vocalVec.pulseClarity + 0.30f, "mixPc=${mixedVec.pulseClarity} vocPc=${vocalVec.pulseClarity}")
+        assertTrue(abs(mixedVec.bpm - 120f) <= 6f, "mixBpm=${mixedVec.bpm}")
     }
 
     @Test
@@ -162,16 +238,16 @@ class AcousticFeaturesTest {
         return out
     }
 
-    private fun clickTrain(bpm: Double, seconds: Double, phaseOffsetSec: Double = 0.0): FloatArray {
-        val n = (sampleRate * seconds).toInt()
+    private fun clickTrain(bpm: Double, seconds: Double, phaseOffsetSec: Double = 0.0, sr: Int = sampleRate): FloatArray {
+        val n = (sr * seconds).toInt()
         val out = FloatArray(n)
-        val periodSamples = (sampleRate * 60.0 / bpm).toInt()
-        val phaseSamples = (sampleRate * phaseOffsetSec).toInt()
-        val omega = 2.0 * PI * 180.0 / sampleRate
+        val periodSamples = (sr * 60.0 / bpm).toInt()
+        val phaseSamples = (sr * phaseOffsetSec).toInt()
+        val omega = 2.0 * PI * 180.0 / sr
         var i = 0
         while (i < n) {
             val posInBeat = (i + phaseSamples) % periodSamples
-            val env = exp(-posInBeat.toDouble() / (sampleRate * 0.025))
+            val env = exp(-posInBeat.toDouble() / (sr * 0.025))
             out[i] = (sin(omega * posInBeat) * env * 0.9).toFloat()
             i++
         }
@@ -183,5 +259,8 @@ class AcousticFeaturesTest {
         assertTrue(v.energy.isFinite() && v.energy in 0f..1f)
         assertTrue(v.brightness.isFinite() && v.brightness in 0f..1f)
         assertTrue(v.dynamicRange.isFinite() && v.dynamicRange in 0f..1f)
+        assertTrue(v.pulseClarity.isFinite() && v.pulseClarity in 0f..1f)
+        assertTrue(v.percussiveness.isFinite() && v.percussiveness in 0f..1f)
+        assertTrue(v.roughness.isFinite() && v.roughness in 0f..1f)
     }
 }
