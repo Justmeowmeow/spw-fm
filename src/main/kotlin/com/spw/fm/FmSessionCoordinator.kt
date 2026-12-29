@@ -1174,14 +1174,16 @@ internal class FmSessionCoordinator(
             is HostReadResult.Available -> {
                 val pb = res.value
                 val sameTrack = currentTrack.matchesIdentity(pb.currentTrackId, pb.currentTrackPath)
-                if (!sameTrack) {
-                    val inStartGrace = synchronized(lock) {
-                        playCommittedAtMs > 0L && (clock() - playCommittedAtMs) in 0L until PLAY_START_GRACE_MS
+                if (!sameTrack || pb.queueSize > 1) {
+                    if (pb.queueSize <= 1) {
+                        val inStartGrace = synchronized(lock) {
+                            playCommittedAtMs > 0L && (clock() - playCommittedAtMs) in 0L until PLAY_START_GRACE_MS
+                        }
+                        if (inStartGrace) {
+                            return
+                        }
                     }
-                    if (inStartGrace && pb.queueSize <= 1) {
-                        return
-                    }
-                    // 用户主动切换到其他专辑/歌单：立即让出播放权，绝不干扰非电台播放
+                    // 用户主动切换到其他专辑/歌单（含同曲进入多曲队列）：立即让出播放权，绝不干扰非电台播放
                     val yielded = updateIfEpoch(myEpoch) {
                         it.copy(isRadioActive = false, isPlaying = false, playbackUnavailable = false)
                     } ?: return
@@ -1278,7 +1280,7 @@ internal class FmSessionCoordinator(
                     submit(engineExecutor, onReject = {
                         synchronized(lock) { advanceInFlight = false }
                     }) {
-                        selectAndPlayNext(myEpoch, reason = null)
+                        selectAndPlayNext(myEpoch, reason = null, autoAdvance = true)
                     }
                 }
             }
@@ -1305,12 +1307,18 @@ internal class FmSessionCoordinator(
         task?.cancel(false)
     }
 
-    private fun selectAndPlayNext(myEpoch: Long, reason: String?, fromSkip: Boolean = false) {
+    private fun selectAndPlayNext(
+        myEpoch: Long,
+        reason: String?,
+        fromSkip: Boolean = false,
+        autoAdvance: Boolean = false
+    ) {
         val snap: LibrarySnapshot
         val channel: FmChannel
         val mode: FmMode
         val profile: TasteProfileSnapshot
         val recent: List<String>
+        val currentTrackSnapshot: FmTrack?
         val currentKey: String?
         val cachedPick: RecommendationPick?
         val snoozedArtists: Set<String>
@@ -1322,7 +1330,8 @@ internal class FmSessionCoordinator(
             mode = state.activeMode
             profile = state.profile
             recent = recentTrackKeys.toList()
-            currentKey = state.currentTrack?.trackKey
+            currentTrackSnapshot = state.currentTrack
+            currentKey = currentTrackSnapshot?.trackKey
             snoozedArtists = state.snoozedArtists.keys
             snoozedAlbums = state.snoozedAlbums.keys
             val pref = prefetchedNext
@@ -1374,7 +1383,15 @@ internal class FmSessionCoordinator(
             return
         }
 
-        playAndCommit(myEpoch, picked.track, notice = reason, fromSkip = fromSkip, reasonLabel = picked.reason)
+        playAndCommit(
+            myEpoch,
+            picked.track,
+            notice = reason,
+            fromSkip = fromSkip,
+            reasonLabel = picked.reason,
+            autoAdvance = autoAdvance,
+            expectedCurrentTrack = currentTrackSnapshot
+        )
     }
 
     private fun playAndCommit(
@@ -1382,10 +1399,30 @@ internal class FmSessionCoordinator(
         track: FmTrack,
         notice: String?,
         fromSkip: Boolean = false,
-        reasonLabel: String? = null
+        reasonLabel: String? = null,
+        autoAdvance: Boolean = false,
+        expectedCurrentTrack: FmTrack? = null
     ) {
         val valid = synchronized(lock) { !closed && epoch == myEpoch }
         if (!valid) return
+
+        if (autoAdvance) {
+            val latestPb = hostPort.readPlaybackState()
+            if (latestPb is HostReadResult.Available) {
+                val pb = latestPb.value
+                val stillOwnTrack = expectedCurrentTrack == null ||
+                    expectedCurrentTrack.matchesIdentity(pb.currentTrackId, pb.currentTrackPath)
+                if (pb.queueSize > 1 || !stillOwnTrack) {
+                    val yielded = updateIfEpoch(myEpoch) {
+                        advanceInFlight = false
+                        it.copy(isRadioActive = false, isPlaying = false, playbackUnavailable = false)
+                    } ?: return
+                    stopPolling()
+                    emitState(yielded)
+                    return
+                }
+            }
+        }
 
         val playResult = hostPort.playTrack(track)
         if (playResult.isFailure) {

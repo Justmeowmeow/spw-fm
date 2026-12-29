@@ -907,4 +907,79 @@ class FmSessionCoordinatorTest {
         assertEquals("mood:late_night", coord.currentState().activeChannel.id)
         assertEquals("深夜静谧", coord.currentState().activeChannel.name)
     }
+
+    @Test
+    fun `same track inside multi-track user playlist yields radio session without overwriting queue`() {
+        val host = FakeHostPort(tracks)
+        val (coord, _) = newCoordinator(host)
+        coord.ensureLoadedAndStart()
+        val first = assertNotNull(coord.currentState().currentTrack)
+        assertTrue(coord.currentState().isRadioActive)
+
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(
+                isPlaying = true,
+                currentTrackId = first.id,
+                currentTrackPath = first.path,
+                positionMs = first.durationMs - 500L,
+                durationMs = first.durationMs,
+                modeName = "Circle",
+                queueSize = 1000,
+                currentIndex = 0
+            )
+        )
+        coord.pollPlaybackOnce(fromEofSignal = true)
+        assertFalse(coord.currentState().isRadioActive)
+        assertFalse(coord.currentState().isPlaying)
+        assertEquals(1, host.played.size)
+    }
+
+    @Test
+    fun `auto-advance aborts and yields if user switches to multi-track playlist before playTrack commits`() {
+        val pendingTasks = mutableListOf<Runnable>()
+        val queueingExecutor = object : AbstractExecutorService() {
+            @Volatile private var terminated = false
+            override fun shutdown() { terminated = true }
+            override fun shutdownNow(): MutableList<Runnable> { terminated = true; return mutableListOf() }
+            override fun isShutdown(): Boolean = terminated
+            override fun isTerminated(): Boolean = terminated
+            override fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean = true
+            override fun execute(command: Runnable) { if (!terminated) pendingTasks.add(command) }
+        }
+        fun flushPending() {
+            while (pendingTasks.isNotEmpty()) {
+                pendingTasks.removeAt(0).run()
+            }
+        }
+
+        val host = FakeHostPort(tracks)
+        val coord = FmSessionCoordinator(
+            hostPort = host,
+            engine = RecommendationEngine(clock = { 1_000_000L }, random = Random(19)),
+            engineExecutor = queueingExecutor,
+            auxExecutor = DirectExecutorService(),
+            clock = { 1_000_000L }
+        )
+        coord.ensureLoadedAndStart()
+        flushPending()
+        val first = assertNotNull(coord.currentState().currentTrack)
+        assertEquals(1, host.played.size)
+
+        // Track reaches EOF while radio owns single-track queue: queues auto-advance onto engineExecutor
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(true, first.id, first.path, first.durationMs - 500L, first.durationMs, "Circle", 1, 0)
+        )
+        coord.pollPlaybackOnce()
+        assertTrue(pendingTasks.isNotEmpty(), "Expected auto-advance task to be queued")
+
+        // Before queued auto-advance runs, user switches to a 1000-song playlist (same song id/path)
+        host.playbackStateResult = HostReadResult.Available(
+            FmPlaybackState(true, first.id, first.path, 0L, first.durationMs, "Circle", 1000, 0)
+        )
+        flushPending()
+
+        assertFalse(coord.currentState().isRadioActive)
+        assertFalse(coord.currentState().isPlaying)
+        assertEquals(1, host.played.size)
+    }
 }

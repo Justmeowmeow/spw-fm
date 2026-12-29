@@ -31,7 +31,11 @@ internal data class AcousticMoodCalibration(
     val percLo: Float = 0.18f,
     val percHi: Float = 0.68f,
     val roughLo: Float = 0.08f,
-    val roughHi: Float = 0.38f
+    val roughHi: Float = 0.38f,
+    val lowLo: Float = 0.20f,
+    val lowHi: Float = 0.52f,
+    val highLo: Float = 0.02f,
+    val highHi: Float = 0.12f
 ) {
     fun normBpm(v: Float): Float = norm(v, bpmLo, bpmHi)
     fun normEnergy(v: Float): Float = norm(v, energyLo, energyHi)
@@ -40,6 +44,8 @@ internal data class AcousticMoodCalibration(
     fun normPulse(v: Float): Float = norm(v, pulseLo, pulseHi)
     fun normPerc(v: Float): Float = norm(v, percLo, percHi)
     fun normRough(v: Float): Float = norm(v, roughLo, roughHi)
+    fun normLow(v: Float): Float = norm(v, lowLo, lowHi)
+    fun normHigh(v: Float): Float = norm(v, highLo, highHi)
 
     private fun norm(v: Float, lo: Float, hi: Float): Float {
         val span = (hi - lo).coerceAtLeast(1e-4f)
@@ -68,6 +74,8 @@ internal data class AcousticMoodCalibration(
             val pulses = FloatArray(n) { vectors[it].pulseClarity }.also { it.sort() }
             val percs = FloatArray(n) { vectors[it].percussiveness }.also { it.sort() }
             val roughs = FloatArray(n) { vectors[it].roughness }.also { it.sort() }
+            val lows = FloatArray(n) { vectors[it].lowBandRatio }.also { it.sort() }
+            val highs = FloatArray(n) { vectors[it].highBandRatio }.also { it.sort() }
             val loIdx = ((n - 1) * 0.15).toInt()
             val hiIdx = ((n - 1) * 0.85).toInt()
             fun pickRange(arr: FloatArray, defLo: Float, defHi: Float, minSpread: Float): Pair<Float, Float> {
@@ -80,9 +88,14 @@ internal data class AcousticMoodCalibration(
             val (brLo, brHi) = pickRange(brights, DEFAULT.brightLo, DEFAULT.brightHi, 0.06f)
             val (dLo, dHi) = pickRange(dyns, DEFAULT.dynLo, DEFAULT.dynHi, 0.08f)
             val (pcLo, pcHi) = pickRange(pulses, DEFAULT.pulseLo, DEFAULT.pulseHi, 0.08f)
-            val (prLo, prHi) = pickRange(percs, DEFAULT.percLo, DEFAULT.percHi, 0.08f)
+            val (prLo, prHi) = pickRange(percs, DEFAULT.percLo, DEFAULT.percHi, 0.06f)
             val (rgLo, rgHi) = pickRange(roughs, DEFAULT.roughLo, DEFAULT.roughHi, 0.06f)
-            return AcousticMoodCalibration(bLo, bHi, eLo, eHi, brLo, brHi, dLo, dHi, pcLo, pcHi, prLo, prHi, rgLo, rgHi)
+            val (lwLo, lwHi) = pickRange(lows, DEFAULT.lowLo, DEFAULT.lowHi, 0.06f)
+            val (hgLo, hgHi) = pickRange(highs, DEFAULT.highLo, DEFAULT.highHi, 0.03f)
+            return AcousticMoodCalibration(
+                bLo, bHi, eLo, eHi, brLo, brHi, dLo, dHi, pcLo, pcHi, prLo, prHi, rgLo, rgHi,
+                lwLo, lwHi, hgLo, hgHi
+            )
         }
     }
 }
@@ -105,18 +118,24 @@ internal enum class AcousticMood(val key: String, val label: String) {
         val nPulse = calibration.normPulse(v.pulseClarity)
         val nPerc = calibration.normPerc(v.percussiveness)
         val nRough = calibration.normRough(v.roughness)
+        val nLow = calibration.normLow(v.lowBandRatio)
+        val nHigh = calibration.normHigh(v.highBandRatio)
         // 基于曲库相对分位 nPulse 计算节拍置信度，仅弱化真正无鼓曲目的假高 BPM
         val beatConf = ((nPulse - 0.05f) / 0.30f).coerceIn(0f, 1f)
         val effNb = nb * beatConf + 0.25f * (1f - beatConf)
         val prior = metadataPrior(features, this)
         val raw = when (this) {
-            ENERGETIC -> 0.30f * nPerc + 0.24f * effNb + 0.20f * nRough + 0.14f * ne + 0.12f * nbr
+            ENERGETIC -> 0.27f * nPerc + 0.22f * effNb + 0.18f * nRough + 0.13f * ne + 0.10f * nbr +
+                0.05f * nLow + 0.05f * nHigh
             UPBEAT -> {
                 val tempoBell = (1f - kotlin.math.abs(effNb - 0.56f) / 0.42f).coerceIn(0f, 1f)
-                0.34f * nPulse + 0.26f * tempoBell + 0.22f * nbr + 0.12f * nPerc + 0.06f * (1f - nRough)
+                0.32f * nPulse + 0.25f * tempoBell + 0.20f * nbr + 0.11f * nPerc +
+                    0.06f * (1f - nRough) + 0.06f * nHigh
             }
-            CHILL -> 0.32f * (1f - nPerc) + 0.26f * (1f - effNb) + 0.22f * (1f - nRough) + 0.20f * nd
-            LATE_NIGHT -> 0.36f * (1f - nbr) + 0.22f * (1f - nRough) + 0.22f * (1f - ne) + 0.20f * (1f - nPerc)
+            CHILL -> 0.29f * (1f - nPerc) + 0.24f * (1f - effNb) + 0.20f * (1f - nRough) +
+                0.19f * nd + 0.08f * (1f - nHigh)
+            LATE_NIGHT -> 0.32f * (1f - nbr) + 0.20f * (1f - nRough) + 0.20f * (1f - ne) +
+                0.18f * (1f - nPerc) + 0.05f * (1f - nHigh) + 0.05f * nLow
         }
         return (raw + prior).coerceIn(0f, 1f)
     }
@@ -141,8 +160,8 @@ internal enum class AcousticMood(val key: String, val label: String) {
         return when (this) {
             ENERGETIC -> nPerc >= 0.44f && (effNb >= 0.42f || nRough >= 0.55f) && ne >= 0.12f &&
                 sEn >= 0.60f && sEn > maxOf(sCh, sLn)
-            UPBEAT -> nPulse >= 0.38f && effNb in 0.28f..0.82f && nbr >= 0.32f && ne >= 0.22f &&
-                sUp >= 0.56f && sUp > maxOf(sCh, sLn) && sUp >= sEn - 0.04f
+            UPBEAT -> nPulse >= 0.32f && effNb in 0.28f..0.82f && nbr >= 0.32f && ne >= 0.22f &&
+                sUp >= 0.54f && sUp > maxOf(sCh, sLn) && sUp >= sEn - 0.06f
             CHILL -> nPerc <= 0.48f && effNb <= 0.52f && nRough <= 0.52f &&
                 sCh >= 0.58f && sCh > maxOf(sEn, sUp)
             LATE_NIGHT -> nbr <= 0.40f && nRough <= 0.46f && ne <= 0.54f && nPerc <= 0.46f &&
@@ -238,6 +257,11 @@ internal sealed interface FmChannel {
         override val name: String = "红心电台"
     }
 
+    data object RecentAdded : FmChannel {
+        override val id: String = "recent_added"
+        override val name: String = "最近入库"
+    }
+
     data class Category(
         override val id: String,
         override val name: String,
@@ -328,7 +352,7 @@ internal data class TasteProfileSnapshot(
     }
 }
 
-/** 轻量声学特征数值（供进阶声学层接入；纯元数据模式下为 null）。 */
+/** 轻量声学特征数值（15 维：节奏/能量/亮度/动态/律动/打击感/粗糙度 + 高低频占比 + 6 维响度无关音色 MFCC）。 */
 internal data class AcousticVector(
     val bpm: Float,
     val energy: Float,
@@ -336,8 +360,20 @@ internal data class AcousticVector(
     val dynamicRange: Float,
     val pulseClarity: Float = 0.42f,
     val percussiveness: Float = 0.38f,
-    val roughness: Float = 0.18f
-)
+    val roughness: Float = 0.18f,
+    val lowBandRatio: Float = 0.36f,
+    val highBandRatio: Float = 0.06f,
+    val timbre1: Float = 0f,
+    val timbre2: Float = 0f,
+    val timbre3: Float = 0f,
+    val timbre4: Float = 0f,
+    val timbre5: Float = 0f,
+    val timbre6: Float = 0f
+) {
+    fun hasTimbre(): Boolean =
+        timbre1 != 0f || timbre2 != 0f || timbre3 != 0f ||
+            timbre4 != 0f || timbre5 != 0f || timbre6 != 0f
+}
 
 internal data class TrackFeatures(
     val trackKey: String,

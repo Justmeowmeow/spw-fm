@@ -7,6 +7,7 @@ import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 internal interface AcousticStreamExtractor {
     fun isAvailable(): Boolean
@@ -61,7 +62,18 @@ internal class StreamingAcousticAnalyzer(
     private var centroidWeightedSum = 0.0
     private var rolloffWeightedSum = 0.0
     private var flatnessWeightedSum = 0.0
+    private var lowRatioWeightedSum = 0.0
+    private var highRatioWeightedSum = 0.0
+    private var bandWeightSum = 0.0
+    private val timbreWeightedSum = DoubleArray(TIMBRE_DIMS)
+    private var timbreWeightSum = 0.0
     private var spectralWeightSum = 0.0
+
+    // 预计算 16 带三角 Mel 滤波器组（100..min(8000, Nyquist) Hz）与当前帧功率缓冲
+    private val melPowers = DoubleArray(MEL_BANDS)
+    private val melBankStart = IntArray(MEL_BANDS)
+    private val melBankEnd = IntArray(MEL_BANDS)
+    private val melBankWeights: Array<FloatArray> = buildMelFilterBank(binHz, effSampleRate * 0.5)
 
     /** 在不连续的 seek 采样窗口之间调用，隔离频谱差分与帧边界避免伪瞬态。 */
     fun beginSegment() {
@@ -160,9 +172,31 @@ internal class StreamingAcousticAnalyzer(
         val (rawBpm, pulseClarity) = estimateTempoAndClarity()
         val bpm = rawBpm.coerceIn(MIN_BPM, MAX_BPM)
 
+        val lowBandRatio = if (bandWeightSum > 1e-9) {
+            (lowRatioWeightedSum / bandWeightSum).coerceIn(0.0, 1.0).toFloat()
+        } else 0.36f
+        val highBandRatio = if (bandWeightSum > 1e-9) {
+            (highRatioWeightedSum / bandWeightSum).coerceIn(0.0, 1.0).toFloat()
+        } else 0.06f
+        val t1: Float; val t2: Float; val t3: Float; val t4: Float; val t5: Float; val t6: Float
+        if (timbreWeightSum > 1e-9) {
+            val invT = 1.0 / timbreWeightSum
+            t1 = (timbreWeightedSum[0] * invT).toFloat().coerceIn(-1f, 1f)
+            t2 = (timbreWeightedSum[1] * invT).toFloat().coerceIn(-1f, 1f)
+            t3 = (timbreWeightedSum[2] * invT).toFloat().coerceIn(-1f, 1f)
+            t4 = (timbreWeightedSum[3] * invT).toFloat().coerceIn(-1f, 1f)
+            t5 = (timbreWeightedSum[4] * invT).toFloat().coerceIn(-1f, 1f)
+            t6 = (timbreWeightedSum[5] * invT).toFloat().coerceIn(-1f, 1f)
+        } else {
+            t1 = 0f; t2 = 0f; t3 = 0f; t4 = 0f; t5 = 0f; t6 = 0f
+        }
+
         if (!bpm.isFinite() || !energy.isFinite() || !brightness.isFinite() ||
             !dynamicRange.isFinite() || !pulseClarity.isFinite() ||
-            !percussiveness.isFinite() || !roughness.isFinite()
+            !percussiveness.isFinite() || !roughness.isFinite() ||
+            !lowBandRatio.isFinite() || !highBandRatio.isFinite() ||
+            !t1.isFinite() || !t2.isFinite() || !t3.isFinite() ||
+            !t4.isFinite() || !t5.isFinite() || !t6.isFinite()
         ) {
             return null
         }
@@ -173,7 +207,15 @@ internal class StreamingAcousticAnalyzer(
             dynamicRange = dynamicRange,
             pulseClarity = pulseClarity,
             percussiveness = percussiveness,
-            roughness = roughness
+            roughness = roughness,
+            lowBandRatio = lowBandRatio,
+            highBandRatio = highBandRatio,
+            timbre1 = t1,
+            timbre2 = t2,
+            timbre3 = t3,
+            timbre4 = t4,
+            timbre5 = t5,
+            timbre6 = t6
         )
     }
 
@@ -196,9 +238,15 @@ internal class StreamingAcousticAnalyzer(
         var magSum = 0.0
         var weightedFreqSum = 0.0
         var totalPow10k = 0.0
+        var fullBandPow = 0.0
+        var lowBandPow = 0.0
+        var highBandPow = 0.0
         var sfLogSum = 0.0
         var sfPowSum = 0.0
         var sfCount = 0
+        if (rmsVal >= ACTIVE_FRAME_RMS) {
+            for (b in 0 until MEL_BANDS) melPowers[b] = 0.0
+        }
 
         var kickSum = 0.0
         var kickCount = 0
@@ -215,6 +263,14 @@ internal class StreamingAcousticAnalyzer(
             val mag = sqrt(power)
 
             if (rmsVal >= ACTIVE_FRAME_RMS) {
+                if (freq in 40.0..10_000.0) {
+                    fullBandPow += power
+                    if (freq <= 250.0) {
+                        lowBandPow += power
+                    } else if (freq >= 2_500.0) {
+                        highBandPow += power
+                    }
+                }
                 if (freq in 100.0..10_000.0) {
                     magSum += mag
                     weightedFreqSum += mag * freq
@@ -274,6 +330,41 @@ internal class StreamingAcousticAnalyzer(
                 flatnessWeightedSum += sf * w
             }
             spectralWeightSum += w
+            if (fullBandPow > 1e-12) {
+                lowRatioWeightedSum += (lowBandPow / fullBandPow).coerceIn(0.0, 1.0) * w
+                highRatioWeightedSum += (highBandPow / fullBandPow).coerceIn(0.0, 1.0) * w
+                bandWeightSum += w
+            }
+            // 计算响度无关的对数 Mel 频谱能量与 DCT-II 音色系数 c1..c6
+            var totalMelPow = 0.0
+            for (b in 0 until MEL_BANDS) {
+                val startK = melBankStart[b]
+                val endK = melBankEnd[b]
+                val weights = melBankWeights[b]
+                var acc = 0.0
+                for (k in startK..endK) {
+                    val re = fftRe[k]
+                    val im = fftIm[k]
+                    acc += (re * re + im * im) * weights[k - startK]
+                }
+                melPowers[b] = acc
+                totalMelPow += acc
+            }
+            if (totalMelPow > 1e-12) {
+                val invMel = 1.0 / totalMelPow
+                for (b in 0 until MEL_BANDS) {
+                    melPowers[b] = ln(melPowers[b] * invMel + 1e-7)
+                }
+                for (c in 0 until TIMBRE_DIMS) {
+                    val row = DCT_MATRIX[c]
+                    var coeff = 0.0
+                    for (b in 0 until MEL_BANDS) {
+                        coeff += row[b] * melPowers[b]
+                    }
+                    timbreWeightedSum[c] += tanh(coeff / TIMBRE_SCALE) * w
+                }
+                timbreWeightSum += w
+            }
         }
 
         val flux = if (hasPrevSpectrum) {
@@ -324,7 +415,7 @@ internal class StreamingAcousticAnalyzer(
         return ((p90 - p10) / 20.0).coerceIn(0.0, 1.0)
     }
 
-    /** 基于绕开人声主频段的多频带 FFT 起音通量计算响度无关的瞬态打击感。 */
+    /** 基于局部均值扣除后的瞬态起音峰与频带起音通量，经二次平滑饱和映射为响度无关且不顶死的打击感。 */
     private fun computePercussiveness(activeRms: Double): Float {
         val frameFloor = maxOf(ACTIVE_FRAME_RMS.toDouble(), activeRms * 0.12)
         var count = 0
@@ -334,22 +425,36 @@ internal class StreamingAcousticAnalyzer(
             }
         }
         if (count < 4) return 0f
-        val vals = FloatArray(count)
-        var sum = 0.0
+        val fluxVals = FloatArray(count)
+        val onsetVals = FloatArray(count)
         var idx = 0
         for (i in 1 until frameCount) {
-            if (segmentIds[i] == segmentIds[i - 1] && frameRms[i] >= frameFloor) {
-                val v = frameBeatFlux[i]
-                vals[idx++] = v
-                sum += v
+            val seg = segmentIds[i]
+            if (seg != segmentIds[i - 1] || frameRms[i] < frameFloor) continue
+            val v = frameBeatFlux[i]
+            fluxVals[idx] = v
+            val left = (i - 5).coerceAtLeast(0)
+            val right = (i + 5).coerceAtMost(frameCount - 1)
+            var sum = 0.0
+            var cnt = 0
+            for (j in left..right) {
+                if (segmentIds[j] == seg) {
+                    sum += frameBeatFlux[j]
+                    cnt++
+                }
             }
+            val localMean = if (cnt > 0) (sum / cnt).toFloat() else 0f
+            onsetVals[idx] = (v - localMean).coerceAtLeast(0f)
+            idx++
         }
-        vals.sort()
-        val meanFlux = sum / count
-        val p85Flux = vals[((count - 1) * 0.85).toInt()].toDouble()
-        val meanNorm = (meanFlux / 0.14).coerceIn(0.0, 1.0)
-        val peakNorm = (p85Flux / 0.34).coerceIn(0.0, 1.0)
-        return (0.45 * meanNorm + 0.55 * peakNorm).coerceIn(0.0, 1.0).toFloat()
+        fluxVals.sort()
+        onsetVals.sort()
+        val p85Flux = fluxVals[((count - 1) * 0.85).toInt()].toDouble()
+        val p85Onset = onsetVals[((count - 1) * 0.85).toInt()].toDouble()
+        val p95Onset = onsetVals[((count - 1) * 0.95).toInt()].toDouble()
+        val raw = (0.40 * (p85Onset / 0.24) + 0.35 * (p95Onset / 0.42) + 0.25 * (p85Flux / 0.50))
+            .coerceAtLeast(0.0)
+        return tanh(raw * 0.85).coerceIn(0.0, 1.0).toFloat()
     }
 
     private fun logFreqNorm(hz: Double): Double {
@@ -515,9 +620,25 @@ internal class StreamingAcousticAnalyzer(
         private const val ACTIVE_FRAME_RMS = 0.003f
         private const val BRIGHTNESS_MIN_HZ = 200.0
         private const val BRIGHTNESS_MAX_HZ = 8000.0
+        private const val MEL_BANDS = 16
+        private const val TIMBRE_DIMS = 6
+        private const val MEL_MIN_HZ = 100.0
+        private const val MEL_MAX_HZ = 8000.0
+        private const val TIMBRE_SCALE = 10.0
         private val LOG_FREQ_SPAN = ln(BRIGHTNESS_MAX_HZ / BRIGHTNESS_MIN_HZ)
         private val LOG_FLATNESS_SPAN = ln(26.0)
         private const val SILENCE_MEAN_SQ = 1e-7
+
+        private fun hzToMel(hz: Double): Double = 2595.0 * log10(1.0 + hz / 700.0)
+        private fun melToHz(mel: Double): Double = 700.0 * (Math.pow(10.0, mel / 2595.0) - 1.0)
+
+        private val DCT_MATRIX = Array(TIMBRE_DIMS) { c ->
+            val order = c + 1
+            val scale = sqrt(2.0 / MEL_BANDS)
+            DoubleArray(MEL_BANDS) { b ->
+                scale * cos(PI * order * (b + 0.5) / MEL_BANDS)
+            }
+        }
 
         private val HANN_WINDOW = FloatArray(FFT_SIZE) { i ->
             (0.5 * (1.0 - cos(2.0 * PI * i / (FFT_SIZE - 1)))).toFloat()
@@ -533,5 +654,34 @@ internal class StreamingAcousticAnalyzer(
         }
         private val TWIDDLE_COS = DoubleArray(FFT_HALF) { k -> cos(-2.0 * PI * k / FFT_SIZE) }
         private val TWIDDLE_SIN = DoubleArray(FFT_HALF) { k -> sin(-2.0 * PI * k / FFT_SIZE) }
+    }
+
+    private fun buildMelFilterBank(binHz: Double, nyquistHz: Double): Array<FloatArray> {
+        val maxHz = nyquistHz.coerceAtMost(MEL_MAX_HZ).coerceAtLeast(MEL_MIN_HZ + 200.0)
+        val melLo = hzToMel(MEL_MIN_HZ)
+        val melHi = hzToMel(maxHz)
+        val centers = DoubleArray(MEL_BANDS + 2) { i ->
+            melToHz(melLo + (melHi - melLo) * i / (MEL_BANDS + 1))
+        }
+        return Array(MEL_BANDS) { b ->
+            val leftHz = centers[b]
+            val centerHz = centers[b + 1]
+            val rightHz = centers[b + 2]
+            val startK = (leftHz / binHz).toInt().coerceIn(1, FFT_HALF)
+            val endK = (kotlin.math.ceil(rightHz / binHz)).toInt().coerceIn(startK, FFT_HALF)
+            melBankStart[b] = startK
+            melBankEnd[b] = endK
+            val leftSpan = (centerHz - leftHz).coerceAtLeast(1e-6)
+            val rightSpan = (rightHz - centerHz).coerceAtLeast(1e-6)
+            FloatArray(endK - startK + 1) { idx ->
+                val hz = (startK + idx) * binHz
+                val w = when {
+                    hz <= leftHz || hz >= rightHz -> 0.0
+                    hz <= centerHz -> (hz - leftHz) / leftSpan
+                    else -> (rightHz - hz) / rightSpan
+                }
+                w.toFloat()
+            }
+        }
     }
 }

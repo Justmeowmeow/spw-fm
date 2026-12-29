@@ -90,6 +90,7 @@ internal fun FmStageCard(
     val playableCount = activeEntry?.playableCount ?: 0
     val isPersonal = session.activeChannel == FmChannel.Personal
     val isHeartChannel = session.activeChannel == FmChannel.Heart
+    val isRecentAdded = session.activeChannel == FmChannel.RecentAdded
     val track = session.currentTrack
     val isHearted = track != null && session.profile.feedbackFor(track.trackKey).hearted
 
@@ -122,6 +123,7 @@ internal fun FmStageCard(
                 ) {
                     when {
                         isHeartChannel -> FmHeartIcon(filled = false, size = 18.dp, color = palette.heart)
+                        isRecentAdded -> FmRecentAddedIcon(size = 18.dp, color = palette.accent)
                         isPersonal -> FmRadioIcon(size = 18.dp, color = palette.accent)
                         else -> FmAudioWaveIcon(size = 18.dp, color = palette.accent)
                     }
@@ -652,6 +654,7 @@ private fun FmEmptyState(
         session.loadStatus == LibraryLoadStatus.PERMISSION_DENIED -> "缺少曲库读取权限" to "请在插件管理中授予曲库读取权限。"
         session.loadStatus == LibraryLoadStatus.FAILED -> "曲库读取失败" to "请稍后点击重试。"
         session.activeChannel == FmChannel.Heart -> "红心电台还是空的" to "点击红心即可将喜欢的歌曲收录到这里。"
+        session.activeChannel == FmChannel.RecentAdded -> "最近入库暂无可播曲目" to "曲库新增歌曲后会自动出现在这里。"
         else -> "当前频道暂无可播曲目" to "可切回私人电台继续收听。"
     }
     Column(

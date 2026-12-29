@@ -193,9 +193,32 @@ class AcousticFeaturesTest {
         val mixedVec = assertNotNull(analyzeMono(mixed))
         assertAllFinite(vocalVec)
         assertAllFinite(mixedVec)
-        assertTrue(mixedVec.percussiveness > vocalVec.percussiveness + 0.20f, "mixPr=${mixedVec.percussiveness} vocPr=${vocalVec.percussiveness}")
+        assertTrue(mixedVec.percussiveness > vocalVec.percussiveness + 0.03f, "mixPr=${mixedVec.percussiveness} vocPr=${vocalVec.percussiveness}")
+        assertTrue(mixedVec.percussiveness < 0.92f, "mixPr should not clip near 1.0, got ${mixedVec.percussiveness}")
         assertTrue(mixedVec.pulseClarity > vocalVec.pulseClarity + 0.30f, "mixPc=${mixedVec.pulseClarity} vocPc=${vocalVec.pulseClarity}")
         assertTrue(abs(mixedVec.bpm - 120f) <= 6f, "mixBpm=${mixedVec.bpm}")
+    }
+
+    @Test
+    fun `polyphonic vocal plus noise and drums does not saturate percussiveness to 1_0`() {
+        val seconds = 8.0
+        val n = (sampleRate * seconds).toInt()
+        val samples = FloatArray(n)
+        val beatPeriod = (sampleRate * 60.0 / 118.0).toInt()
+        val rng = kotlin.random.Random(13)
+        for (i in 0 until n) {
+            val t = i.toDouble() / sampleRate
+            val vocal = (sin(2.0 * PI * 440.0 * t) + 0.6 * sin(2.0 * PI * 880.0 * t) + 0.3 * sin(2.0 * PI * 1320.0 * t)) * 0.16
+            val pos = i % beatPeriod
+            val kick = sin(2.0 * PI * 85.0 * pos / sampleRate) * exp(-pos.toDouble() / (sampleRate * 0.04)) * 0.55
+            val hatPos = (i + beatPeriod / 2) % beatPeriod
+            val hat = (rng.nextDouble() * 2.0 - 1.0) * exp(-hatPos.toDouble() / (sampleRate * 0.018)) * 0.30
+            val bed = (rng.nextDouble() * 2.0 - 1.0) * 0.08
+            samples[i] = (vocal + kick + hat + bed).coerceIn(-1.0, 1.0).toFloat()
+        }
+        val vec = assertNotNull(analyzeMono(samples))
+        assertAllFinite(vec)
+        assertTrue(vec.percussiveness in 0.25f..0.90f, "Expected unsaturated polyphonic percussiveness, got ${vec.percussiveness}")
     }
 
     @Test
@@ -209,6 +232,24 @@ class AcousticFeaturesTest {
             abs(introVec.dynamicRange - pure.dynamicRange) <= 0.1f,
             "pure=${pure.dynamicRange} withIntro=${introVec.dynamicRange}"
         )
+    }
+
+    @Test
+    fun `band ratios distinguish bass from treble and timbre MFCC is loudness invariant`() {
+        val bass = assertNotNull(analyzeMono(sine(120.0, 2.0, 0.4f)))
+        val treble = assertNotNull(analyzeMono(sine(4500.0, 2.0, 0.4f)))
+        assertAllFinite(bass)
+        assertAllFinite(treble)
+        assertTrue(bass.lowBandRatio > treble.lowBandRatio + 0.5f, "bassLow=${bass.lowBandRatio} trebleLow=${treble.lowBandRatio}")
+        assertTrue(treble.highBandRatio > bass.highBandRatio + 0.5f, "trebleHigh=${treble.highBandRatio} bassHigh=${bass.highBandRatio}")
+        assertTrue(bass.hasTimbre())
+        assertTrue(treble.hasTimbre())
+
+        // Loudness invariance of timbre1..6
+        val quietBass = assertNotNull(analyzeMono(sine(120.0, 2.0, 0.12f)))
+        assertTrue(abs(bass.timbre1 - quietBass.timbre1) <= 0.05f, "t1=${bass.timbre1} quietT1=${quietBass.timbre1}")
+        assertTrue(abs(bass.timbre2 - quietBass.timbre2) <= 0.05f, "t2=${bass.timbre2} quietT2=${quietBass.timbre2}")
+        assertTrue(abs(bass.timbre3 - quietBass.timbre3) <= 0.05f, "t3=${bass.timbre3} quietT3=${quietBass.timbre3}")
     }
 
     private fun analyzeMono(samples: FloatArray, sr: Int = sampleRate): AcousticVector? {
@@ -262,5 +303,13 @@ class AcousticFeaturesTest {
         assertTrue(v.pulseClarity.isFinite() && v.pulseClarity in 0f..1f)
         assertTrue(v.percussiveness.isFinite() && v.percussiveness in 0f..1f)
         assertTrue(v.roughness.isFinite() && v.roughness in 0f..1f)
+        assertTrue(v.lowBandRatio.isFinite() && v.lowBandRatio in 0f..1f)
+        assertTrue(v.highBandRatio.isFinite() && v.highBandRatio in 0f..1f)
+        assertTrue(v.timbre1.isFinite() && v.timbre1 in -1f..1f)
+        assertTrue(v.timbre2.isFinite() && v.timbre2 in -1f..1f)
+        assertTrue(v.timbre3.isFinite() && v.timbre3 in -1f..1f)
+        assertTrue(v.timbre4.isFinite() && v.timbre4 in -1f..1f)
+        assertTrue(v.timbre5.isFinite() && v.timbre5 in -1f..1f)
+        assertTrue(v.timbre6.isFinite() && v.timbre6 in -1f..1f)
     }
 }

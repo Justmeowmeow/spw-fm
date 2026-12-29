@@ -291,6 +291,9 @@ internal fun FmChannelPanel(
     val heartEntry = remember(channels) {
         channels.firstOrNull { it.channel == FmChannel.Heart } ?: ChannelEntry(FmChannel.Heart, 0)
     }
+    val recentAddedEntry = remember(channels) {
+        channels.firstOrNull { it.channel == FmChannel.RecentAdded }
+    }
     val categoryEntries = remember(channels, selectedDimension) {
         channels.filter { entry ->
             val cat = entry.channel as? FmChannel.Category ?: return@filter false
@@ -352,6 +355,18 @@ internal fun FmChannelPanel(
                 icon = { iconColor -> FmHeartIcon(filled = false, size = 20.dp, color = iconColor) },
                 onClick = { onSelectChannel(FmChannel.Heart) }
             )
+            if (recentAddedEntry != null) {
+                FmChannelRow(
+                    title = "最近入库",
+                    subtitle = "优先播放新加入曲库歌曲",
+                    count = recentAddedEntry.playableCount,
+                    selected = activeChannel == FmChannel.RecentAdded,
+                    heartTone = false,
+                    palette = palette,
+                    icon = { iconColor -> FmRecentAddedIcon(size = 20.dp, color = iconColor) },
+                    onClick = { onSelectChannel(FmChannel.RecentAdded) }
+                )
+            }
         }
 
         Column(
