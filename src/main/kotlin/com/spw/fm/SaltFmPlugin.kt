@@ -86,6 +86,7 @@ private fun readFileStat(rawPath: String): Pair<Long, Long>? = try {
 
 private fun resolveInitialChannel(id: String): FmChannel = when (id) {
     FmChannel.Heart.id -> FmChannel.Heart
+    FmChannel.RecentAdded.id -> FmChannel.RecentAdded
     FmChannel.Personal.id -> FmChannel.Personal
     else -> {
         val parts = id.split(':', limit = 2)

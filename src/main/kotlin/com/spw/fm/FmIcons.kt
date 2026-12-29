@@ -402,6 +402,30 @@ internal fun FmSnoozeIcon(
     }
 }
 
+/** 最近入库星芒/新增图标（用于「最近入库」频道）。 */
+@Composable
+internal fun FmRecentAddedIcon(
+    size: Dp = 20.dp,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val sx = this.size.width / 24f
+        val sy = this.size.height / 24f
+        val sw = this.size.minDimension * (1.85f / 24f)
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val sparkle = newComposePath().apply {
+            moveTo(12f * sx, 3f * sy)
+            cubicTo(12.8f * sx, 8.2f * sy, 15.8f * sx, 11.2f * sy, 21f * sx, 12f * sy)
+            cubicTo(15.8f * sx, 12.8f * sy, 12.8f * sx, 15.8f * sy, 12f * sx, 21f * sy)
+            cubicTo(11.2f * sx, 15.8f * sy, 8.2f * sx, 12.8f * sy, 3f * sx, 12f * sy)
+            cubicTo(8.2f * sx, 11.2f * sy, 11.2f * sx, 8.2f * sy, 12f * sx, 3f * sy)
+            close()
+        }
+        drawPath(sparkle, color = color, style = stroke)
+    }
+}
+
 /** 屏蔽列表搜索放大镜图标。 */
 @Composable
 internal fun FmSearchIcon(

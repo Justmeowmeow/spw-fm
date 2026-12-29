@@ -79,8 +79,9 @@ internal object SpwPlaybackQueueBridge {
     }
 
     private fun readQueueSnapshot(): QueueSnapshot {
+        val sym = SpwHostSymbols.resolved()
         val (controllerCls, instance) = resolveController()
-        val modeCls = Class.forName(SpwHostSymbols.PLAYBACK_MODE_CLASS)
+        val modeCls = Class.forName(sym.playbackModeClass)
         val stateFlowCls = Class.forName(SpwHostSymbols.STATE_FLOW_CLASS)
         val stateFlow = controllerCls.getMethod("getPlaybackQueueState").invoke(instance)
             ?: throw ReflectiveOperationException("队列状态流不可用")
@@ -150,11 +151,12 @@ internal object SpwPlaybackQueueBridge {
             val flow = monitor.getMethod(SpwHostSymbols.PLAYBACK_PROGRESS_METHOD).invoke(instance)
             val progress = stateFlowCls.getMethod("getValue").invoke(flow)
             if (progress != null) {
-                val progCls = Class.forName(SpwHostSymbols.PISCES_PROGRESS_CLASS)
+                val sym = SpwHostSymbols.resolved()
+                val progCls = Class.forName(sym.piscesProgressClass)
                 if (progCls.isInstance(progress)) {
-                    posMs = (progCls.getMethod(SpwHostSymbols.PISCES_PROGRESS_POSITION_METHOD).invoke(progress) as Number)
+                    posMs = (progCls.getMethod(sym.piscesProgressPositionMethod).invoke(progress) as Number)
                         .toLong().coerceAtLeast(0L)
-                    durMs = (progCls.getMethod(SpwHostSymbols.PISCES_PROGRESS_DURATION_METHOD).invoke(progress) as Number)
+                    durMs = (progCls.getMethod(sym.piscesProgressDurationMethod).invoke(progress) as Number)
                         .toLong().coerceAtLeast(0L)
                 }
             }

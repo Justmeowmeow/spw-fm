@@ -284,4 +284,34 @@ class RecommendationEngineTest {
         }
         assertTrue(coreHits >= 60, "Expected quintessential late-night track to dominate, got $coreHits/100")
     }
+
+    @Test
+    fun `explore mode boosts recently added unplayed tracks and reports reason`() {
+        val nowMs = 100L * 86_400_000L
+        val fresh = FmTrack("fresh", "刚入库", "歌手A", "专辑A", "歌手A", "D:/fresh.flac", 2025, "流行", 210_000L)
+        val old = FmTrack("old", "老歌", "歌手B", "专辑B", "歌手B", "D:/old.flac", 2015, "流行", 210_000L)
+        val behaviors = mapOf(
+            fresh.id to HostTrackBehavior(fresh.id, fresh.path, playCount = 0, addedTimeMs = nowMs - 2L * 86_400_000L, lastPlayedAtMs = 0L, totalListenDurationMs = 0L, isFavorite = false),
+            old.id to HostTrackBehavior(old.id, old.path, playCount = 0, addedTimeMs = nowMs - 200L * 86_400_000L, lastPlayedAtMs = 0L, totalListenDurationMs = 0L, isFavorite = false)
+        )
+        val snap = LibrarySnapshot(listOf(fresh, old), HostBehaviorSnapshot(behaviors, emptyMap(), true))
+        val engine = RecommendationEngine(clock = { nowMs }, random = Random(99))
+        assertTrue(engine.recentAddedBoost(nowMs - 2L * 86_400_000L, nowMs, 0) > 0.25)
+        assertEquals(0.0, engine.recentAddedBoost(nowMs - 2L * 86_400_000L, nowMs, 3))
+        val picks = (1..100).mapNotNull {
+            engine.pickNextWithReason(snap, FmChannel.Personal, FmMode.EXPLORE, TasteProfileSnapshot(), emptyList(), null)
+        }
+        val freshHits = picks.count { it.track.id == "fresh" }
+        assertTrue(freshHits >= 55, "Expected fresh track boost in Explore mode, got $freshHits/100")
+        assertTrue(picks.any { it.track.id == "fresh" && it.reason == "近期新歌" })
+    }
+
+    @Test
+    fun `acousticSimilarity incorporates 15-dim timbre when present`() {
+        val engine = RecommendationEngine(clock = { 1_000_000L }, random = Random(1))
+        val base = AcousticVector(110f, 0.65f, 0.50f, 0.45f, 0.5f, 0.4f, 0.2f, 0.30f, 0.20f, 0.4f, -0.3f, 0.2f, -0.1f, 0.1f, -0.2f)
+        val similar = AcousticVector(110f, 0.65f, 0.50f, 0.45f, 0.5f, 0.4f, 0.2f, 0.30f, 0.20f, 0.42f, -0.28f, 0.18f, -0.09f, 0.11f, -0.19f)
+        val diffTimbre = AcousticVector(110f, 0.65f, 0.50f, 0.45f, 0.5f, 0.4f, 0.2f, 0.08f, 0.48f, -0.6f, 0.5f, -0.5f, 0.4f, -0.4f, 0.5f)
+        assertTrue(engine.acousticSimilarity(base, similar) > engine.acousticSimilarity(base, diffTimbre) + 0.08)
+    }
 }

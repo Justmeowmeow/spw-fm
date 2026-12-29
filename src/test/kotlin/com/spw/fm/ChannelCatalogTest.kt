@@ -95,7 +95,7 @@ class ChannelCatalogTest {
             .filter { it.dimension == ChannelDimension.MOOD }
         assertTrue(moods.any { it.id == "mood:chill" && it.name == "舒缓放松" })
         assertTrue(moods.any { it.id == "mood:late_night" && it.name == "深夜静谧" })
-        assertEquals(6, ChannelCatalog.filterPool(snap, moods.first { it.id == "mood:chill" }, TasteProfileSnapshot()) { chillVec }.size)
+        assertEquals(6, ChannelCatalog.filterPool(snap, moods.first { it.id == "mood:chill" }, TasteProfileSnapshot(), acousticLookup = { chillVec }).size)
     }
 
     @Test
@@ -166,5 +166,52 @@ class ChannelCatalogTest {
                 "Expected balanced mood '${entry.channel.name}' count in 10..60, got ${entry.playableCount}"
             )
         }
+    }
+
+    @Test
+    fun `recent added channel uses 30-day window and falls back to newest 30 tracks`() {
+        val nowMs = 100L * 86_400_000L
+        val tracks = (1..35).map { i ->
+            FmTrack("r$i", "新歌 $i", "歌手 $i", "专辑 $i", "歌手 $i", "D:/Music/r$i.flac", 2024, "流行", 210_000L)
+        }
+        val byId = tracks.mapIndexed { idx, t ->
+            val daysAgo = if (idx < 6) (idx + 1).toLong() else (40 + idx).toLong()
+            t.id to HostTrackBehavior(
+                trackId = t.id,
+                path = t.path,
+                playCount = 0,
+                addedTimeMs = nowMs - daysAgo * 86_400_000L,
+                lastPlayedAtMs = 0L,
+                totalListenDurationMs = 0L,
+                isFavorite = false
+            )
+        }.toMap()
+        val snap = LibrarySnapshot(tracks, HostBehaviorSnapshot(byId, emptyMap(), true))
+        val catalog = ChannelCatalog.buildCatalog(snap, TasteProfileSnapshot(), nowMs = nowMs)
+        val recentEntry = catalog.firstOrNull { it.channel == FmChannel.RecentAdded }
+        assertEquals(6, recentEntry?.playableCount)
+        assertEquals(6, ChannelCatalog.filterPool(snap, FmChannel.RecentAdded, TasteProfileSnapshot(), nowMs = nowMs).size)
+
+        // All older than 30 days -> fall back to newest 30 tracks
+        val oldById = tracks.mapIndexed { idx, t ->
+            t.id to HostTrackBehavior(
+                trackId = t.id,
+                path = t.path,
+                playCount = 0,
+                addedTimeMs = nowMs - (60L + idx) * 86_400_000L,
+                lastPlayedAtMs = 0L,
+                totalListenDurationMs = 0L,
+                isFavorite = false
+            )
+        }.toMap()
+        val oldSnap = LibrarySnapshot(tracks, HostBehaviorSnapshot(oldById, emptyMap(), true))
+        assertEquals(
+            30,
+            ChannelCatalog.filterPool(oldSnap, FmChannel.RecentAdded, TasteProfileSnapshot(), nowMs = nowMs).size
+        )
+
+        // No addedTime data -> hide channel
+        val emptySnap = LibrarySnapshot(tracks)
+        assertTrue(ChannelCatalog.buildCatalog(emptySnap, TasteProfileSnapshot(), nowMs = nowMs).none { it.channel == FmChannel.RecentAdded })
     }
 }

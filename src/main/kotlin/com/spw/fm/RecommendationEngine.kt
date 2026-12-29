@@ -5,6 +5,7 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
@@ -83,18 +84,22 @@ internal class RecommendationEngine(
             return false
         }
 
+        val nowMs = clock()
         val moodCalibration = if (channel is FmChannel.Category && channel.dimension == ChannelDimension.MOOD) {
             ChannelCatalog.computeMoodCalibration(snapshot, profile, acousticLookup)
         } else {
             AcousticMoodCalibration.DEFAULT
         }
+        val recentAddedKeys = if (channel == FmChannel.RecentAdded) {
+            ChannelCatalog.recentAddedTrackKeys(snapshot, profile, nowMs)
+        } else null
         var totalPoolCount = 0
         var nonCurrentCount = 0
         var unsnoozedPoolCount = 0
         var singleFallback: FmTrack? = null
         for (i in allTracks.indices) {
             val track = allTracks[i]
-            if (!ChannelCatalog.matchesChannel(snapshot, track, channel, profile, acousticLookup, moodCalibration)) continue
+            if (!ChannelCatalog.matchesChannel(snapshot, track, channel, profile, acousticLookup, moodCalibration, nowMs, recentAddedKeys)) continue
             totalPoolCount++
             if (singleFallback == null) singleFallback = track
             if (track.trackKey != currentTrackKey) nonCurrentCount++
@@ -121,7 +126,6 @@ internal class RecommendationEngine(
             cooldownKeys.add(recentTrackKeys[i])
         }
 
-        val nowMs = clock()
         val timeSlot = TimeSlot.fromEpochMs(nowMs, zoneId)
         val clampedAcousticWeight = acousticWeight.coerceIn(0.0, 0.7)
         val currentAcoustic = if (clampedAcousticWeight > 0.0 && currentTrackKey != null) {
@@ -160,7 +164,7 @@ internal class RecommendationEngine(
             topSize = 0
             for (i in allTracks.indices) {
                 val track = allTracks[i]
-                if (!ChannelCatalog.matchesChannel(snapshot, track, channel, profile, acousticLookup, moodCalibration)) continue
+                if (!ChannelCatalog.matchesChannel(snapshot, track, channel, profile, acousticLookup, moodCalibration, nowMs, recentAddedKeys)) continue
                 if (applySnooze && isSnoozed(track)) continue
                 val key = track.trackKey
                 if (!allowCurrentFallback && key == currentTrackKey) continue
@@ -223,6 +227,7 @@ internal class RecommendationEngine(
         val temperature = when (channel) {
             FmChannel.Personal -> mode.temperature
             FmChannel.Heart -> 0.85
+            FmChannel.RecentAdded -> 0.75
             is FmChannel.Category -> 0.70
         }
         val idx = sampleSoftmaxIndex(topScores, topSize, temperature)
@@ -246,7 +251,11 @@ internal class RecommendationEngine(
         val skipPenGenre = LinkedHashMap<String, Double>()
         var yearSum = 0.0
         var yearTotal = 0.0
-        var bpmSum = 0.0; var energySum = 0.0; var brightSum = 0.0; var dynSum = 0.0; var acWeight = 0.0
+        var bpmSum = 0.0; var energySum = 0.0; var brightSum = 0.0; var dynSum = 0.0
+        var pulseSum = 0.0; var percSum = 0.0; var roughSum = 0.0
+        var lowSum = 0.0; var highSum = 0.0
+        var t1Sum = 0.0; var t2Sum = 0.0; var t3Sum = 0.0; var t4Sum = 0.0; var t5Sum = 0.0; var t6Sum = 0.0
+        var acWeight = 0.0; var timbreWeight = 0.0
 
         fun addPositive(track: FmTrack, weight: Double) {
             if (weight <= 0.0) return
@@ -274,7 +283,21 @@ internal class RecommendationEngine(
                     energySum += ac.energy * weight
                     brightSum += ac.brightness * weight
                     dynSum += ac.dynamicRange * weight
+                    pulseSum += ac.pulseClarity * weight
+                    percSum += ac.percussiveness * weight
+                    roughSum += ac.roughness * weight
+                    lowSum += ac.lowBandRatio * weight
+                    highSum += ac.highBandRatio * weight
                     acWeight += weight
+                    if (ac.hasTimbre()) {
+                        t1Sum += ac.timbre1 * weight
+                        t2Sum += ac.timbre2 * weight
+                        t3Sum += ac.timbre3 * weight
+                        t4Sum += ac.timbre4 * weight
+                        t5Sum += ac.timbre5 * weight
+                        t6Sum += ac.timbre6 * weight
+                        timbreWeight += weight
+                    }
                 }
             }
         }
@@ -338,7 +361,18 @@ internal class RecommendationEngine(
                 bpm = (bpmSum / acWeight).toFloat(),
                 energy = (energySum / acWeight).toFloat(),
                 brightness = (brightSum / acWeight).toFloat(),
-                dynamicRange = (dynSum / acWeight).toFloat()
+                dynamicRange = (dynSum / acWeight).toFloat(),
+                pulseClarity = (pulseSum / acWeight).toFloat(),
+                percussiveness = (percSum / acWeight).toFloat(),
+                roughness = (roughSum / acWeight).toFloat(),
+                lowBandRatio = (lowSum / acWeight).toFloat(),
+                highBandRatio = (highSum / acWeight).toFloat(),
+                timbre1 = if (timbreWeight > 0.0) (t1Sum / timbreWeight).toFloat() else 0f,
+                timbre2 = if (timbreWeight > 0.0) (t2Sum / timbreWeight).toFloat() else 0f,
+                timbre3 = if (timbreWeight > 0.0) (t3Sum / timbreWeight).toFloat() else 0f,
+                timbre4 = if (timbreWeight > 0.0) (t4Sum / timbreWeight).toFloat() else 0f,
+                timbre5 = if (timbreWeight > 0.0) (t5Sum / timbreWeight).toFloat() else 0f,
+                timbre6 = if (timbreWeight > 0.0) (t6Sum / timbreWeight).toFloat() else 0f
             )
         } else null
 
@@ -363,6 +397,7 @@ internal class RecommendationEngine(
 
     private fun defaultChannelReason(channel: FmChannel, mode: FmMode): String = when (channel) {
         FmChannel.Heart -> "红心收藏"
+        FmChannel.RecentAdded -> "最近入库"
         is FmChannel.Category -> channel.name
         FmChannel.Personal -> when (mode) {
             FmMode.FAMILIAR -> "熟悉旋律"
@@ -492,6 +527,8 @@ internal class RecommendationEngine(
 
         var modeBias = 0.0
         var slotBias = 0.0
+        var freshBoost = 0.0
+        val addedTimeMs = hostBehavior?.addedTimeMs ?: 0L
         if (channel == FmChannel.Personal) {
             modeBias = when (mode) {
                 FmMode.DEFAULT -> (if (fb.hearted) 0.45 else 0.0) + (if (hostBehavior?.isFavorite == true) 0.15 else 0.0)
@@ -499,12 +536,16 @@ internal class RecommendationEngine(
                 FmMode.EXPLORE -> {
                     val rarity = 1.0 / (1.0 + totalPlays * 0.65)
                     val staleness = (daysSincePlayed / 60.0).coerceAtMost(1.0)
-                    rarity * 0.95 + staleness * 0.35 - (if (fb.hearted) 0.30 else 0.0)
+                    freshBoost = recentAddedBoost(addedTimeMs, nowMs, totalPlays)
+                    rarity * 0.95 + staleness * 0.35 + freshBoost - (if (fb.hearted) 0.30 else 0.0)
                 }
             }
             if (timeOfDayEnabled) {
                 slotBias = timeSlotBias(timeSlot, features, acousticVector, fb)
             }
+        } else if (channel == FmChannel.RecentAdded && addedTimeMs > 0L && nowMs >= addedTimeMs) {
+            val daysSinceAdded = ((nowMs - addedTimeMs) / 86_400_000.0).coerceAtLeast(0.0)
+            modeBias = exp(-daysSinceAdded / 30.0) * 0.45
         }
 
         var negArtistRaw = 0.0
@@ -550,8 +591,10 @@ internal class RecommendationEngine(
 
         val reason = when {
             channel == FmChannel.Heart -> "红心收藏"
+            channel == FmChannel.RecentAdded -> "最近入库"
             channel is FmChannel.Category -> channel.name
             isHearted && mode != FmMode.EXPLORE -> "红心收藏"
+            mode == FmMode.EXPLORE && freshBoost >= 0.15 -> "近期新歌"
             mode == FmMode.EXPLORE && totalPlays <= 1 -> "曲库宝藏"
             mode == FmMode.EXPLORE && daysSincePlayed >= 45.0 -> "久未重温"
             artistSim >= 0.55 -> "常听歌手"
@@ -601,6 +644,19 @@ internal class RecommendationEngine(
         return shaped.coerceAtMost(MAX_SKIP_GROUP_PENALTY)
     }
 
+    internal fun recentAddedBoost(addedTimeMs: Long, nowMs: Long, totalPlays: Int): Double {
+        if (addedTimeMs <= 0L || nowMs < addedTimeMs || totalPlays > 2) return 0.0
+        val daysSinceAdded = (nowMs - addedTimeMs) / 86_400_000.0
+        if (daysSinceAdded > 30.0) return 0.0
+        val recency = (1.0 - daysSinceAdded / 30.0).coerceIn(0.0, 1.0)
+        val playFactor = when (totalPlays) {
+            0 -> 1.0
+            1 -> 0.75
+            else -> 0.45
+        }
+        return 0.30 * recency * playFactor
+    }
+
     internal fun acousticSimilarity(a: AcousticVector, b: AcousticVector): Double {
         val ratio = (a.bpm.coerceAtLeast(1f) / b.bpm.coerceAtLeast(1f)).toDouble()
         val rawLog = abs(ln(ratio))
@@ -613,8 +669,24 @@ internal class RecommendationEngine(
         val percDiff = abs(a.percussiveness - b.percussiveness).toDouble()
         val pulseDiff = abs(a.pulseClarity - b.pulseClarity).toDouble()
         val roughDiff = abs(a.roughness - b.roughness).toDouble()
-        val dist = bpmDist * 0.22 + energyDiff * 0.18 + brightDiff * 0.15 + dynDiff * 0.10 +
-            percDiff * 0.15 + pulseDiff * 0.10 + roughDiff * 0.10
+        val dist = if (a.hasTimbre() || b.hasTimbre()) {
+            val lowDiff = abs(a.lowBandRatio - b.lowBandRatio).toDouble()
+            val highDiff = abs(a.highBandRatio - b.highBandRatio).toDouble()
+            val d1 = (a.timbre1 - b.timbre1).toDouble()
+            val d2 = (a.timbre2 - b.timbre2).toDouble()
+            val d3 = (a.timbre3 - b.timbre3).toDouble()
+            val d4 = (a.timbre4 - b.timbre4).toDouble()
+            val d5 = (a.timbre5 - b.timbre5).toDouble()
+            val d6 = (a.timbre6 - b.timbre6).toDouble()
+            val timbreDist = (sqrt((d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6) / 6.0) / 0.85)
+                .coerceIn(0.0, 1.0)
+            bpmDist * 0.18 + energyDiff * 0.14 + brightDiff * 0.11 + dynDiff * 0.08 +
+                percDiff * 0.12 + pulseDiff * 0.08 + roughDiff * 0.07 +
+                lowDiff * 0.06 + highDiff * 0.06 + timbreDist * 0.10
+        } else {
+            bpmDist * 0.22 + energyDiff * 0.18 + brightDiff * 0.15 + dynDiff * 0.10 +
+                percDiff * 0.15 + pulseDiff * 0.10 + roughDiff * 0.10
+        }
         return (1.0 - dist).coerceIn(0.0, 1.0)
     }
 

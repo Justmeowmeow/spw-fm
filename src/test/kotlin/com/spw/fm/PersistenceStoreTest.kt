@@ -194,4 +194,39 @@ class PersistenceStoreTest {
         assertEquals(settings, memImported.first)
         assertEquals(4, memImported.second.feedbackFor("d:/music/a.flac").completions)
     }
+
+    @Test
+    fun `AcousticIndexStore round-trips 15-dim vector and invalidates old algo version`() {
+        val dir = Files.createTempDirectory(workspace(), "acoustic-store-")
+        val file = dir.resolve("acoustic_index.json")
+        val store = AcousticIndexStore(path = file)
+        val original = AcousticVector(
+            bpm = 118.5f,
+            energy = 0.72f,
+            brightness = 0.54f,
+            dynamicRange = 0.48f,
+            pulseClarity = 0.66f,
+            percussiveness = 0.51f,
+            roughness = 0.22f,
+            lowBandRatio = 0.31f,
+            highBandRatio = 0.19f,
+            timbre1 = 0.412f,
+            timbre2 = -0.256f,
+            timbre3 = 0.105f,
+            timbre4 = -0.088f,
+            timbre5 = 0.044f,
+            timbre6 = -0.173f
+        )
+        assertTrue(store.save(AcousticIndexSnapshot(mapOf("d:/a.flac" to AcousticCacheEntry(1024L, 2000L, original)))))
+        val loaded = AcousticIndexStore(path = file).load().vectorFor("d:/a.flac")
+        assertNotNull(loaded)
+        assertEquals(original.lowBandRatio, loaded.lowBandRatio)
+        assertEquals(original.highBandRatio, loaded.highBandRatio)
+        assertEquals(original.timbre1, loaded.timbre1)
+        assertEquals(original.timbre6, loaded.timbre6)
+
+        // Old algo version (v6) must be cleanly invalidated
+        Files.writeString(file, """{"schemaVersion":1,"algo":6,"entries":{"d:/a.flac":{"sz":1024,"mt":2000,"bpm":118,"en":0.7,"br":0.5,"dr":0.5}}}""")
+        assertTrue(AcousticIndexStore(path = file).load().entries.isEmpty())
+    }
 }

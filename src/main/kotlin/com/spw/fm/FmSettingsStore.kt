@@ -16,6 +16,7 @@ internal data class FmSettings(
     fun resolveChannel(catalog: List<ChannelEntry>): FmChannel = when (defaultChannelId) {
         FmChannel.Personal.id -> FmChannel.Personal
         FmChannel.Heart.id -> FmChannel.Heart
+        FmChannel.RecentAdded.id -> FmChannel.RecentAdded
         else -> catalog.firstOrNull { it.channel.id == defaultChannelId }?.channel ?: FmChannel.Personal
     }
 }

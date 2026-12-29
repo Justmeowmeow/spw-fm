@@ -115,10 +115,11 @@ internal object SpwHostDataBridge {
     }
 
     private fun resolveAppDatabase(): Any {
-        val holderCls = Class.forName(SpwHostSymbols.APP_DATABASE_HOLDER_CLASS)
-        val holderInstance = holderCls.getField(SpwHostSymbols.APP_DATABASE_HOLDER_INSTANCE).get(null)
+        val sym = SpwHostSymbols.resolved()
+        val holderCls = Class.forName(sym.appDatabaseHolderClass)
+        val holderInstance = holderCls.getField(sym.appDatabaseHolderInstance).get(null)
             ?: throw ReflectiveOperationException("无法获取 AppDatabase 持有者实例")
-        val getter = holderCls.getMethod(SpwHostSymbols.APP_DATABASE_GETTER)
+        val getter = holderCls.getMethod(sym.appDatabaseGetter)
         return getter.invoke(holderInstance) ?: throw ReflectiveOperationException("无法获取 AppDatabase 实例")
     }
 

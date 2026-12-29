@@ -70,13 +70,14 @@ internal class FmHooks(
 
         if (!hookLifetime.commit { installState = InstallState.HOOK_FAILED }) return
         val registrar = WorkshopApi.hookRegistrar
+        val sym = SpwHostSymbols.resolved()
 
         // 1. 主内容区叠加层（priority = 100 高于默认 50，避免遮盖其他插件页面）
         val appNavResult = runCatching {
             registrar.afterComposable(
                 className = SpwHostSymbols.APP_NAVIGATION_CLASS,
                 methodName = SpwHostSymbols.APP_NAVIGATION_METHOD,
-                inClass = SpwHostSymbols.NAV_CONTENT_SINGLETON_CLASS,
+                inClass = sym.navContentSingletonClass,
                 priority = 100
             ) {
                 FmHostOverlay(
@@ -96,9 +97,9 @@ internal class FmHooks(
             FmLog.warn("AppNavigation Hook 安装失败，回退尝试 NavigationContent", appNavResult.exceptionOrNull())
             val navContentResult = runCatching {
                 registrar.afterComposable(
-                    className = SpwHostSymbols.NAV_CONTENT_CLASS,
-                    methodName = SpwHostSymbols.NAV_CONTENT_METHOD,
-                    inClass = SpwHostSymbols.MAIN_SURFACE_CLASS,
+                    className = sym.navContentClass,
+                    methodName = sym.navContentMethod,
+                    inClass = sym.mainSurfaceClass,
                     parameterTypes = listOf(
                         "dev.chrisbanes.haze.HazeState",
                         "androidx.compose.ui.Modifier",
@@ -125,14 +126,14 @@ internal class FmHooks(
 
         // 2a. 侧栏入口挂载于原生「音乐库」路由项之后（使用 afterComposable 与 Aura 等插件的 replaceComposable 共存）
         runCatching {
-            val routeItemClass = Class.forName(SpwHostSymbols.SIDEBAR_ROUTE_ITEM_CLASS)
-            val routeGetter = routeItemClass.getMethod(SpwHostSymbols.SIDEBAR_ROUTE_GETTER)
+            val routeItemClass = Class.forName(sym.sidebarRouteItemClass)
+            val routeGetter = routeItemClass.getMethod(sym.sidebarRouteGetter)
             val musicLibraryRouteClass = Class.forName(SpwHostSymbols.MUSIC_LIBRARY_ROUTE_CLASS)
             registrar.afterComposable(
-                className = SpwHostSymbols.SIDEBAR_CLASS,
-                methodName = SpwHostSymbols.SIDEBAR_ROUTE_ITEM_METHOD,
-                inClass = SpwHostSymbols.SIDEBAR_ITEMS_CONTENT_CLASS,
-                parameterTypes = listOf(SpwHostSymbols.SIDEBAR_ROUTE_ITEM_CLASS),
+                className = sym.sidebarClass,
+                methodName = sym.sidebarRouteItemMethod,
+                inClass = sym.sidebarItemsContentClass,
+                parameterTypes = listOf(sym.sidebarRouteItemClass),
                 priority = 100
             ) { call ->
                 val routeItem = call.getArgument(0)
@@ -161,9 +162,9 @@ internal class FmHooks(
         // 2b. 顶栏入口（用户关闭侧栏入口或侧栏 Hook 失败时生效）
         runCatching {
             registrar.afterComposable(
-                className = SpwHostSymbols.DEBUG_CAPTION_BUTTON_CLASS,
-                methodName = SpwHostSymbols.DEBUG_CAPTION_BUTTON_METHOD,
-                inClass = SpwHostSymbols.CAPTION_BUTTONS_CLASS,
+                className = sym.debugCaptionButtonClass,
+                methodName = sym.debugCaptionButtonMethod,
+                inClass = sym.captionButtonsClass,
                 parameterTypes = emptyList()
             ) {
                 CompositionLocalProvider(LocalFmReducedMotion provides controller.hostPreferences.reduceMotion) {
@@ -250,8 +251,8 @@ internal class FmHooks(
         // 4. 侧栏单选互斥（全部 4 个 Hook 均必须检查 !bypassSidebarStyleMask）
         runCatching {
             registrar.hookMethod(
-                className = SpwHostSymbols.SIDEBAR_ITEM_STYLE_CLASS,
-                methodName = SpwHostSymbols.SIDEBAR_STYLE_BG_METHOD,
+                className = sym.sidebarItemStyleClass,
+                methodName = sym.sidebarStyleBgMethod,
                 parameterTypes = listOf("boolean", "boolean")
             ) {
                 before { param ->
@@ -270,8 +271,8 @@ internal class FmHooks(
 
         runCatching {
             registrar.hookMethod(
-                className = SpwHostSymbols.SIDEBAR_ITEM_STYLE_CLASS,
-                methodName = SpwHostSymbols.SIDEBAR_STYLE_TEXT_COLOR_METHOD,
+                className = sym.sidebarItemStyleClass,
+                methodName = sym.sidebarStyleTextColorMethod,
                 parameterTypes = listOf("boolean")
             ) {
                 before { param ->
@@ -286,8 +287,8 @@ internal class FmHooks(
 
         runCatching {
             registrar.hookMethod(
-                className = SpwHostSymbols.SIDEBAR_ITEM_STYLE_CLASS,
-                methodName = SpwHostSymbols.SIDEBAR_STYLE_TEXT_STYLE_METHOD,
+                className = sym.sidebarItemStyleClass,
+                methodName = sym.sidebarStyleTextStyleMethod,
                 parameterTypes = listOf("boolean")
             ) {
                 before { param ->
@@ -302,8 +303,8 @@ internal class FmHooks(
 
         runCatching {
             registrar.hookMethod(
-                className = SpwHostSymbols.SIDEBAR_ITEM_STYLE_CLASS,
-                methodName = SpwHostSymbols.SIDEBAR_STYLE_INDICATOR_METHOD,
+                className = sym.sidebarItemStyleClass,
+                methodName = sym.sidebarStyleIndicatorMethod,
                 parameterTypes = emptyList()
             ) {
                 before { param ->
@@ -366,7 +367,7 @@ internal class FmHooks(
             WorkshopApi.hookRegistrar.replaceComposable(
                 className = SpwHostSymbols.APP_NAVIGATION_CLASS,
                 methodName = SpwHostSymbols.APP_NAVIGATION_METHOD,
-                inClass = SpwHostSymbols.NAV_CONTENT_SINGLETON_CLASS,
+                inClass = SpwHostSymbols.resolved().navContentSingletonClass,
                 parameterTypes = emptyList(),
                 priority = 100
             ) {

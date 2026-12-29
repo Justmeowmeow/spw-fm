@@ -162,8 +162,9 @@ private fun hasHostCustomWallpaper(): Boolean =
 private fun rememberHostContentSurfaceTint(): Color? {
     val composer = currentComposer
     return runCatching {
-        val cls = HostThemeMembers.type(SpwHostSymbols.MAIN_CONTENT_TINT_CLASS)
-        val raw = (cls.hostThemeMethod(SpwHostSymbols.MAIN_CONTENT_TINT_METHOD, Composer::class.java)
+        val sym = SpwHostSymbols.resolved()
+        val cls = HostThemeMembers.type(sym.mainContentTintClass)
+        val raw = (cls.hostThemeMethod(sym.mainContentTintMethod, Composer::class.java)
             .invoke(null, composer) as? Long) ?: return null
         if (raw == 0L || raw == 16L) return null
         Color(raw.toULong())
@@ -262,31 +263,32 @@ internal fun rememberHostSidebarStyle(palette: FmPalette): HostSidebarStyle {
         showIndicator = true
     )
 
-    val local = remember {
+    val sym = remember { SpwHostSymbols.resolved() }
+    val local = remember(sym) {
         runCatching {
-            val cls = HostThemeMembers.type(SpwHostSymbols.SIDEBAR_ITEM_LAYOUT_CLASS)
-            cls.hostThemeMethod(SpwHostSymbols.SIDEBAR_ITEM_STYLE_LOCAL_GETTER).invoke(null) as? CompositionLocal<*>
+            val cls = HostThemeMembers.type(sym.sidebarItemLayoutClass)
+            cls.hostThemeMethod(sym.sidebarItemStyleLocalGetter).invoke(null) as? CompositionLocal<*>
         }.getOrNull()
     }
     val style = local?.current ?: return fallback
 
-    return remember(style, fallback, palette) {
+    return remember(style, fallback, palette, sym) {
         runCatching {
             val cls = style.javaClass
             val bgMethod = cls.hostThemeMethod(
-                SpwHostSymbols.SIDEBAR_STYLE_BG_METHOD,
+                sym.sidebarStyleBgMethod,
                 Boolean::class.javaPrimitiveType,
                 Boolean::class.javaPrimitiveType
             )
             val textColorMethod = cls.hostThemeMethod(
-                SpwHostSymbols.SIDEBAR_STYLE_TEXT_COLOR_METHOD,
+                sym.sidebarStyleTextColorMethod,
                 Boolean::class.javaPrimitiveType
             )
             val textStyleMethod = cls.hostThemeMethod(
-                SpwHostSymbols.SIDEBAR_STYLE_TEXT_STYLE_METHOD,
+                sym.sidebarStyleTextStyleMethod,
                 Boolean::class.javaPrimitiveType
             )
-            val indicatorMethod = cls.hostThemeMethod(SpwHostSymbols.SIDEBAR_STYLE_INDICATOR_METHOD)
+            val indicatorMethod = cls.hostThemeMethod(sym.sidebarStyleIndicatorMethod)
 
             FmHooks.bypassSidebarStyleMask = true
             try {
