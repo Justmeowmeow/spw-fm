@@ -8,6 +8,7 @@ import java.lang.classfile.Signature;
 import java.lang.classfile.constantpool.StringEntry;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.reflect.Modifier;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Enumeration;
@@ -22,36 +23,41 @@ import java.util.zip.ZipFile;
 
 /**
  * 校验 Salt FM 直接 Compose / SaltUI / Workshop API / Skia ABI、精简 JRE 约束及 SpwHostSymbols 契约。
- * 用法：java scripts/VerifyComposeAbi.java <spmod路径> <SPW宿主归档路径>
+ * 用法：
+ *   完整宿主模式：java scripts/VerifyComposeAbi.java <spmod路径> <SPW宿主归档路径>
+ *   离线 CI 模式：java scripts/VerifyComposeAbi.java --offline-list <spmod路径> <classpath清单文件>
  */
 public class VerifyComposeAbi {
     public static void main(String[] args) throws Exception {
-        if (args.length < 2) {
+        boolean offlineMode = args.length >= 3 && "--offline-list".equals(args[0]);
+        if (!offlineMode && args.length < 2) {
             System.err.println("Usage: java scripts/VerifyComposeAbi.java <spmod-path> <spw-host-archive-path>");
+            System.err.println("   or: java scripts/VerifyComposeAbi.java --offline-list <spmod-path> <classpath-file>");
             System.exit(2);
         }
 
-        Path spmod = Path.of(args[0]);
-        Path spwHostArchive = Path.of(args[1]);
-
+        Path spmod = Path.of(offlineMode ? args[1] : args[0]);
         Map<String, Set<String>> spwMethods = new HashMap<>();
-        try (ZipFile zf = new ZipFile(spwHostArchive.toFile())) {
-            Enumeration<? extends ZipEntry> entries = zf.entries();
-            while (entries.hasMoreElements()) {
-                ZipEntry entry = entries.nextElement();
-                String name = entry.getName();
-                if (!name.endsWith(".class") || !isCheckedOwner(name)) continue;
-                ClassModel cm = ClassFile.of().parse(zf.getInputStream(entry).readAllBytes());
-                String owner = cm.thisClass().asInternalName();
-                Set<String> methods = spwMethods.computeIfAbsent(owner, k -> new HashSet<>());
-                for (MethodModel mm : cm.methods()) {
-                    methods.add(mm.methodName().stringValue() + mm.methodType().stringValue());
-                }
+        if (offlineMode) {
+            Path cpListFile = Path.of(args[2]);
+            int indexedJars = 0;
+            for (String line : Files.readAllLines(cpListFile)) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) continue;
+                Path jar = Path.of(trimmed);
+                if (!Files.isRegularFile(jar)) continue;
+                indexedJars++;
+                indexArchive(jar, spwMethods);
             }
+            System.out.println("MODE: OFFLINE_CI");
+            System.out.println("INDEXED COMPILE_ONLY JARS: " + indexedJars);
+        } else {
+            Path spwHostArchive = Path.of(args[1]);
+            indexArchive(spwHostArchive, spwMethods);
         }
 
         if (spwMethods.isEmpty()) {
-            System.err.println("ERROR: No androidx/compose classes found in " + spwHostArchive);
+            System.err.println("ERROR: No androidx/compose classes found in indexed archives");
             System.exit(2);
         }
 
@@ -78,6 +84,16 @@ public class VerifyComposeAbi {
                             forbidden++;
                             continue;
                         }
+                        if (owner.equals("androidx/compose/ui/graphics/Path_nonAndroidKt")) {
+                            System.out.println("FORBIDDEN COMPOSE ABI (use newComposePath()): " + owner + " (called from " + caller + ")");
+                            forbidden++;
+                            continue;
+                        }
+                        if (owner.startsWith("androidx/compose/foundation/lazy/")) {
+                            System.out.println("FORBIDDEN COMPOSE LAZY (use SaltUI LazyColumn): " + owner + " (called from " + caller + ")");
+                            forbidden++;
+                            continue;
+                        }
 
                         if (!isCheckedOwner(owner)) continue;
                         String sig = ii.name().stringValue() + ii.type().stringValue();
@@ -96,28 +112,73 @@ public class VerifyComposeAbi {
             }
         }
 
+        if (offlineMode) {
+            System.out.println("INDEXED COMPILE_ONLY CLASSES: " + spwMethods.size());
+            System.out.println("TOTAL FORBIDDEN CALLS: " + forbidden);
+            System.out.println("TOTAL MISSING: " + missing);
+            try (ZipFile plugin = new ZipFile(spmod.toFile())) {
+                var symbols = readSymbols(plugin);
+                long classKeys = symbols.keySet().stream().filter(k -> k.endsWith("_CLASS")).count();
+                if (classKeys == 0 || symbols.entrySet().stream().anyMatch(e -> e.getKey().endsWith("_CLASS") && e.getValue().isBlank())) {
+                    System.out.println("INVALID SpwHostSymbols: missing or blank _CLASS constants");
+                    System.exit(1);
+                }
+                System.out.println("OFFLINE SYMBOL TABLE ENTRIES: " + symbols.size() + " (_CLASS=" + classKeys + ")");
+            }
+            if (missing > 0 || forbidden > 0) {
+                System.exit(1);
+            }
+            return;
+        }
+
         System.out.println("INDEXED HOST COMPOSE/API/SKIA CLASSES: " + spwMethods.size());
         System.out.println("TOTAL FORBIDDEN JRE CALLS: " + forbidden);
         System.out.println("TOTAL MISSING: " + missing);
 
         int hostFailures;
+        Path spwHostArchive = Path.of(args[1]);
         try (ZipFile plugin = new ZipFile(spmod.toFile()); ZipFile host = new ZipFile(spwHostArchive.toFile())) {
-            var entry = plugin.getEntry("classes/com/spw/fm/SpwHostSymbols.class");
-            if (entry == null) throw new IllegalArgumentException("Plugin is missing SpwHostSymbols.class");
-            var symbols = new HashMap<String, String>();
-            var model = ClassFile.of().parse(plugin.getInputStream(entry).readAllBytes());
-            for (var field : model.fields()) {
-                var value = field.findAttribute(Attributes.constantValue());
-                if (value.isPresent() && value.get().constant() instanceof StringEntry s) {
-                    symbols.put(field.fieldName().stringValue(), s.stringValue());
-                }
-            }
+            var symbols = readSymbols(plugin);
             hostFailures = new HostChecks(host, symbols).verify();
         }
 
         if (missing > 0 || forbidden > 0 || hostFailures > 0) {
             System.exit(1);
         }
+    }
+
+    private static void indexArchive(Path archive, Map<String, Set<String>> methodIndex) throws IOException {
+        try (ZipFile zf = new ZipFile(archive.toFile())) {
+            Enumeration<? extends ZipEntry> entries = zf.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                String name = entry.getName();
+                if (!name.endsWith(".class") || !isCheckedOwner(name)) continue;
+                ClassModel cm = ClassFile.of().parse(zf.getInputStream(entry).readAllBytes());
+                String owner = cm.thisClass().asInternalName();
+                Set<String> methods = methodIndex.computeIfAbsent(owner, k -> new HashSet<>());
+                for (MethodModel mm : cm.methods()) {
+                    methods.add(mm.methodName().stringValue() + mm.methodType().stringValue());
+                }
+            }
+        }
+    }
+
+    private static Map<String, String> readSymbols(ZipFile plugin) throws IOException {
+        var entry = plugin.getEntry("classes/com/spw/fm/host/SpwHostSymbols.class");
+        if (entry == null) {
+            entry = plugin.getEntry("classes/com/spw/fm/SpwHostSymbols.class");
+        }
+        if (entry == null) throw new IllegalArgumentException("Plugin is missing SpwHostSymbols.class");
+        var symbols = new HashMap<String, String>();
+        var model = ClassFile.of().parse(plugin.getInputStream(entry).readAllBytes());
+        for (var field : model.fields()) {
+            var value = field.findAttribute(Attributes.constantValue());
+            if (value.isPresent() && value.get().constant() instanceof StringEntry s) {
+                symbols.put(field.fieldName().stringValue(), s.stringValue());
+            }
+        }
+        return symbols;
     }
 
     static boolean isCheckedOwner(String owner) {

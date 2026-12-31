@@ -34,10 +34,10 @@ jobs:
       - name: Run unit tests and build .spmod
         run: |
           New-Item -ItemType Directory -Force -Path .tmp/test-data | Out-Null
-          ./gradlew.bat test plugin --no-daemon --console=plain
+          ./gradlew.bat test plugin exportOfflineAbiClasspath --no-daemon --console=plain
 
-      - name: Run static checks
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/verify-abi.ps1
+      - name: Run offline bytecode ABI and static checks
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/verify-abi.ps1 -OfflineOnly
 
       - name: Verify .spmod artifact
         run: |

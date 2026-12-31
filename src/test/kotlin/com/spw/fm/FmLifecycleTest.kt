@@ -1,5 +1,11 @@
 package com.spw.fm
 
+import com.spw.fm.engine.*
+import com.spw.fm.acoustic.*
+import com.spw.fm.store.*
+import com.spw.fm.host.*
+import com.spw.fm.ui.*
+
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -133,5 +139,21 @@ class FmLifecycleTest {
         assertTrue(fmStatusMessage(FmHooks.InstallState.PERMISSION_DENIED).contains("权限"))
         assertTrue(fmStatusMessage(FmHooks.InstallState.HOOK_FAILED).contains("兼容"))
         assertTrue(fmStatusMessage(FmHooks.InstallState.ACTIVE).contains("已启用"))
+    }
+
+    @Test
+    fun `safeHookBefore and safeHookCall isolate exceptions and LinkageError while rethrowing JVM Error`() {
+        FmLog.resetOnceKeysForTest()
+        safeHookBefore("rt") { throw IllegalStateException("boom") }
+        safeHookBefore("link") { throw NoSuchMethodError("gone") }
+        assertEquals(42, safeHookCall("rt-val", 42) { throw RuntimeException("fail") })
+        assertEquals("fallback", safeHookCall("link-val", "fallback") { throw NoClassDefFoundError("missing") })
+        assertEquals("ok", safeHookCall("ok-val", "fallback") { "ok" })
+        assertFailsWith<AssertionError> {
+            safeHookBefore("fatal") { throw AssertionError("must propagate") }
+        }
+        assertFailsWith<AssertionError> {
+            safeHookCall("fatal-val", 0) { throw AssertionError("must propagate") }
+        }
     }
 }

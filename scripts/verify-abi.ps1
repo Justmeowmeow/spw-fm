@@ -1,7 +1,8 @@
 ﻿param(
     [string]$SpmodPath = "",
     [string]$SpwHostArchive = "",
-    [switch]$RequireHost
+    [switch]$RequireHost,
+    [switch]$OfflineOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -68,12 +69,15 @@ if ([string]::IsNullOrWhiteSpace($SpwHostArchive)) {
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($SpwHostArchive) -or -not (Test-Path -LiteralPath $SpwHostArchive)) {
+$useOffline = $OfflineOnly.IsPresent
+if (-not $useOffline -and ([string]::IsNullOrWhiteSpace($SpwHostArchive) -or -not (Test-Path -LiteralPath $SpwHostArchive))) {
     if ($RequireHost) { Write-Error "要求完整 ABI 校验，但未找到 SPW 宿主归档。请传入 -SpwHostArchive。" }
-    Write-Warning "未自动定位到本机 SPW 宿主归档；跳过字节码 ABI 与宿主符号检查。完整门禁请传 -RequireHost -SpwHostArchive <路径>。"
-    exit 0
+    Write-Warning "未自动定位到本机 SPW 宿主归档；改用离线 compileOnly 字节码 ABI 校验模式。"
+    $useOffline = $true
 }
-Write-Host "  host : $SpwHostArchive"
+if (-not $useOffline) {
+    Write-Host "  host : $SpwHostArchive"
+}
 
 # 定位 JDK 25+ java.exe（java.lang.classfile 需 JDK 24+）
 $javaExe = $null
@@ -103,10 +107,26 @@ if (-not $javaExe) {
     Write-Error "未找到 JDK 25 java.exe"
 }
 
-Write-Host "=== 3. 执行 Compose/SaltUI ABI、宿主反射符号与 Hook 契约校验 ==="
 $verifier = Join-Path $PSScriptRoot "VerifyComposeAbi.java"
-& $javaExe '-Dstdout.encoding=UTF-8' $verifier $SpmodPath $SpwHostArchive
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "ABI 或宿主符号契约校验失败（退出码 $LASTEXITCODE）"
+if ($useOffline) {
+    Write-Host "=== 3. 执行离线 Compose/SaltUI ABI 与禁用 API 字节码校验 ==="
+    $cpFile = Join-Path $repoRoot "build\tmp\offline-abi-classpath.txt"
+    if (-not (Test-Path -LiteralPath $cpFile)) {
+        & (Join-Path $repoRoot "gradlew.bat") exportOfflineAbiClasspath --console=plain
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "导出离线 ABI classpath 失败（退出码 $LASTEXITCODE）"
+        }
+    }
+    & $javaExe '-Dstdout.encoding=UTF-8' $verifier --offline-list $SpmodPath $cpFile
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "离线字节码 ABI 校验失败（退出码 $LASTEXITCODE）"
+    }
+    Write-Host "=== 离线字节码 ABI 与静态规范校验全部通过（完整宿主符号契约请在本机传 -RequireHost） ==="
+} else {
+    Write-Host "=== 3. 执行 Compose/SaltUI ABI、宿主反射符号与 Hook 契约校验 ==="
+    & $javaExe '-Dstdout.encoding=UTF-8' $verifier $SpmodPath $SpwHostArchive
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "ABI 或宿主符号契约校验失败（退出码 $LASTEXITCODE）"
+    }
+    Write-Host "=== ABI、宿主符号与静态规范校验全部通过 ==="
 }
-Write-Host "=== ABI、宿主符号与静态规范校验全部通过 ==="

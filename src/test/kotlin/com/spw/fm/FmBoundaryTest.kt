@@ -1,5 +1,10 @@
 package com.spw.fm
 
+import com.spw.fm.engine.*
+import com.spw.fm.acoustic.*
+import com.spw.fm.store.*
+import com.spw.fm.host.*
+import com.spw.fm.ui.*
 import java.lang.classfile.ClassFile
 import java.lang.classfile.instruction.FieldInstruction
 import java.lang.classfile.instruction.InvokeDynamicInstruction
@@ -15,47 +20,79 @@ class FmBoundaryTest {
     private val localPackage = "com/spw/fm/"
     private val sdk = "com/xuncorp/spw/workshop/api/WorkshopApi"
 
-    @Test
-    fun `core pure utilities and domain services have no Compose SaltUI WorkshopApi or bridge references`() {
-        val pureClasses = listOf(
-            "FmLog", "FmLogBuffer", "FmLogExport", "HookLifetime", "FmUiState",
-            "TrackKeyRules", "LibrarySnapshot", "MetadataFeatureExtractor",
-            "ChannelCatalog", "RecommendationEngine", "FmSessionCoordinator", "FmSessionState",
-            "JsonFileAccess", "NioJsonFileAccess", "VersionedJsonDocument",
-            "FmSettingsStore", "TasteProfileStore",
-            "StreamingAcousticAnalyzer", "AcousticIndexStore", "AcousticIndexCoordinator",
-            "AcousticIndexStatus", "AcousticCacheEntry", "AcousticIndexSnapshot", "TagCoverageReport",
-            "FmProfileBackup", "AcousticMood", "AcousticMoodCalibration", "TimeSlot", "RecommendationPick",
-            "HostPlaylistSummary", "FmHistoryItem"
-        )
-        for (name in pureClasses) {
-            val forbidden = references(name).filter {
-                it.owner.startsWith("androidx/compose/") ||
-                    it.owner.startsWith(sdk) ||
-                    it.owner.startsWith(localPackage + "Spw") ||
-                    it.owner.startsWith("com/moriafly/salt/")
-            }
-            assertEquals(emptyList(), forbidden, name)
+    private fun mainClassesRoot(): Path {
+        // Resolve the main compiled output directory via SaltFmPlugin (guaranteed in root package)
+        return Path.of(SaltFmPlugin::class.java.protectionDomain.codeSource.location.toURI()).resolve(localPackage)
+    }
+
+    private fun walkClassFiles(dir: Path): List<Path> {
+        if (!Files.isDirectory(dir)) return emptyList()
+        return Files.walk(dir).use { stream ->
+            stream.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".class") }.toList()
         }
     }
 
     @Test
+    fun `engine store and acoustic subpackages have zero Compose SaltUI WorkshopApi host or ui references`() {
+        val root = mainClassesRoot()
+        val purePackages = listOf("engine", "store", "acoustic")
+        val forbiddenRefs = mutableListOf<String>()
+        for (pkg in purePackages) {
+            val classes = walkClassFiles(root.resolve(pkg))
+            assertTrue(classes.isNotEmpty(), "Expected compiled classes in com.spw.fm.$pkg")
+            for (path in classes) {
+                for (ref in referencesInClassFile(path)) {
+                    val bad = ref.owner.startsWith("androidx/compose/") ||
+                        ref.owner.startsWith("com/moriafly/salt/") ||
+                        ref.owner.startsWith(sdk) ||
+                        ref.owner.startsWith("${localPackage}host/") ||
+                        ref.owner.startsWith("${localPackage}ui/")
+                    if (bad) {
+                        forbiddenRefs += "$pkg: ${ref.caller}.${ref.method} -> ${ref.owner}.${ref.member}"
+                    }
+                }
+            }
+        }
+        assertEquals(emptyList(), forbiddenRefs)
+    }
+
+    @Test
+    fun `host subpackage never depends on ui subpackage`() {
+        val hostClasses = walkClassFiles(mainClassesRoot().resolve("host"))
+        assertTrue(hostClasses.isNotEmpty(), "Expected compiled classes in com.spw.fm.host")
+        val violations = mutableListOf<String>()
+        for (path in hostClasses) {
+            for (ref in referencesInClassFile(path)) {
+                if (ref.owner.startsWith("${localPackage}ui/")) {
+                    violations += "${ref.caller}.${ref.method} -> ${ref.owner}.${ref.member}"
+                }
+            }
+        }
+        assertEquals(emptyList(), violations)
+    }
+
+    @Test
     fun `FmIcons never calls Path_nonAndroidKt or zero-arg PathParser toPath`() {
-        val refs = references("FmIconsKt")
+        val uiDir = mainClassesRoot().resolve("ui")
+        val iconClasses = Files.list(uiDir).use { files ->
+            files.filter {
+                val n = it.fileName.toString()
+                n == "FmIconsKt.class" || (n.startsWith("FmIconsKt\$") && n.endsWith(".class"))
+            }.toList()
+        }
+        assertTrue(iconClasses.isNotEmpty(), "Expected compiled FmIconsKt classes in com.spw.fm.ui")
+        val refs = iconClasses.flatMap(::referencesInClassFile)
         val forbidden = refs.filter {
             (it.owner == "androidx/compose/ui/graphics/Path_nonAndroidKt" && it.member == "Path") ||
                 (it.owner == "androidx/compose/ui/graphics/vector/PathParser" && it.member == "toPath" && it.descriptor == "()Landroidx/compose/ui/graphics/Path;")
         }
         assertEquals(emptyList(), forbidden)
-        assertTrue(refs.any { it.owner == localPackage + "FmIconsKt" && it.member == "newComposePath" })
+        assertTrue(refs.any { it.owner == "${localPackage}ui/FmIconsKt" && it.member == "newComposePath" })
     }
 
     @Test
-    fun `no plugin class calls forbidden jdk httpserver or foundation LazyColumn`() {
-        val packagePath = Path.of(FmLog::class.java.protectionDomain.codeSource.location.toURI()).resolve(localPackage)
-        val classes = Files.list(packagePath).use { files ->
-            files.filter { it.fileName.toString().endsWith(".class") }.toList()
-        }
+    fun `no plugin class recursively calls forbidden jdk httpserver or foundation LazyColumn`() {
+        val classes = walkClassFiles(mainClassesRoot())
         assertTrue(classes.isNotEmpty())
         val hits = mutableListOf<String>()
         for (path in classes) {
@@ -88,40 +125,35 @@ class FmBoundaryTest {
 
     @Test
     fun `boundary scanner detects direct and lambda references`() {
-        val refs = references("FmLeakingFixture", FmLeakingFixture::class.java)
-        assertTrue(refs.any { it.owner == localPackage + "FmLog" && it.member == "info" })
-        assertTrue(refs.any { it.owner == sdk + "\$Playback" && it.member == "isPlaying" })
+        val fixtureDir = Path.of(FmLeakingFixture::class.java.protectionDomain.codeSource.location.toURI()).resolve(localPackage)
+        val fixtureFiles = Files.list(fixtureDir).use { files ->
+            files.filter {
+                val n = it.fileName.toString()
+                n == "FmLeakingFixture.class" || (n.startsWith("FmLeakingFixture\$") && n.endsWith(".class"))
+            }.toList()
+        }
+        val refs = fixtureFiles.flatMap(::referencesInClassFile)
+        assertTrue(refs.any { it.owner == "${localPackage}store/FmLog" && it.member == "info" })
+        assertTrue(refs.any { it.owner == "$sdk\$Playback" && it.member == "isPlaying" })
     }
 
     private data class Reference(val caller: String, val method: String, val owner: String, val member: String, val descriptor: String)
 
-    private fun references(simpleName: String, anchor: Class<*> = FmLog::class.java): List<Reference> {
-        val packagePath = Path.of(anchor.protectionDomain.codeSource.location.toURI()).resolve(localPackage)
-        val paths = Files.list(packagePath).use { files ->
-            files.filter {
-                val name = it.fileName.toString()
-                name == "$simpleName.class" || (name.startsWith("$simpleName\$") && name.endsWith(".class"))
-            }.toList()
-        }
-        assertTrue(paths.isNotEmpty(), "No compiled classes for $simpleName")
-        return buildList {
-            for (path in paths) {
-                val model = ClassFile.of().parse(path)
-                for (method in model.methods()) {
-                    val code = method.code().orElse(null) ?: continue
-                    for (instruction in code) {
-                        fun addRef(owner: String, member: String, desc: String) {
-                            add(Reference(model.thisClass().asInternalName(), method.methodName().stringValue(), owner, member, desc))
-                        }
-                        when (instruction) {
-                            is InvokeInstruction -> addRef(instruction.owner().asInternalName(), instruction.name().stringValue(), instruction.type().stringValue())
-                            is FieldInstruction -> addRef(instruction.owner().asInternalName(), instruction.name().stringValue(), instruction.type().stringValue())
-                            is InvokeDynamicInstruction -> instruction.bootstrapArgs().filterIsInstance<DirectMethodHandleDesc>().forEach {
-                                addRef(it.owner().descriptorString().removePrefix("L").removeSuffix(";"), it.methodName(), it.lookupDescriptor())
-                            }
-                            else -> Unit
-                        }
+    private fun referencesInClassFile(path: Path): List<Reference> = buildList {
+        val model = ClassFile.of().parse(path)
+        for (method in model.methods()) {
+            val code = method.code().orElse(null) ?: continue
+            for (instruction in code) {
+                fun addRef(owner: String, member: String, desc: String) {
+                    add(Reference(model.thisClass().asInternalName(), method.methodName().stringValue(), owner, member, desc))
+                }
+                when (instruction) {
+                    is InvokeInstruction -> addRef(instruction.owner().asInternalName(), instruction.name().stringValue(), instruction.type().stringValue())
+                    is FieldInstruction -> addRef(instruction.owner().asInternalName(), instruction.name().stringValue(), instruction.type().stringValue())
+                    is InvokeDynamicInstruction -> instruction.bootstrapArgs().filterIsInstance<DirectMethodHandleDesc>().forEach {
+                        addRef(it.owner().descriptorString().removePrefix("L").removeSuffix(";"), it.methodName(), it.lookupDescriptor())
                     }
+                    else -> Unit
                 }
             }
         }
