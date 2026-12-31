@@ -1,5 +1,11 @@
 package com.spw.fm
 
+import com.spw.fm.engine.*
+import com.spw.fm.acoustic.*
+import com.spw.fm.store.*
+import com.spw.fm.host.*
+import com.spw.fm.ui.*
+
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertFalse

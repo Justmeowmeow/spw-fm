@@ -111,6 +111,22 @@ tasks.test {
     systemProperty("spw.fm.test.workspace", layout.projectDirectory.dir(".tmp/test-data").asFile.absolutePath)
 }
 
+tasks.register("exportOfflineAbiClasspath") {
+    group = "verification"
+    description = "Export compileOnly classpath jars for offline CI bytecode ABI verification"
+    val outputFile = layout.buildDirectory.file("tmp/offline-abi-classpath.txt")
+    outputs.file(outputFile)
+    doLast {
+        val target = outputFile.get().asFile
+        target.parentFile.mkdirs()
+        val jars = configurations.compileClasspath.get().files
+            .filter { it.isFile && it.extension.equals("jar", ignoreCase = true) }
+            .sortedBy { it.absolutePath }
+            .joinToString("\n") { it.absolutePath }
+        target.writeText(jars + "\n", Charsets.UTF_8)
+    }
+}
+
 spmod {
     PluginClass = "com.spw.fm.SaltFmPlugin"
     PluginId = "com.spw.fm"
