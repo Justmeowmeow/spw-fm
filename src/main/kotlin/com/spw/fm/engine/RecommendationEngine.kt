@@ -117,6 +117,7 @@ internal class RecommendationEngine(
         val allowCurrentFallback = nonCurrentCount == 0
         val effectiveCount = if (allowCurrentFallback) totalPoolCount else nonCurrentCount
         val cooldownWindow = when {
+            effectiveCount > 120 -> 25
             effectiveCount > 40 -> 15
             effectiveCount > 16 -> 8
             effectiveCount > 6 -> 3
@@ -157,13 +158,13 @@ internal class RecommendationEngine(
         val totalGenreW = max(1.0, context.maxGenreWeight)
         val totalLangW = max(1.0, context.maxLangWeight)
         val topK = TOP_K.coerceAtMost(effectiveCount)
-        val topTracks = arrayOfNulls<FmTrack>(topK)
-        val topReasons = arrayOfNulls<String>(topK)
-        val topScores = DoubleArray(topK)
-        var topSize = 0
+        val useStratifiedPersonal = channel == FmChannel.Personal
+        val heartedTop = TopKBuffer(topK)
+        val nonHeartedTop = TopKBuffer(topK)
 
         fun collectCandidates(respectCooldown: Boolean, applySnooze: Boolean) {
-            topSize = 0
+            heartedTop.clear()
+            nonHeartedTop.clear()
             for (i in allTracks.indices) {
                 val track = allTracks[i]
                 if (!ChannelCatalog.matchesChannel(snapshot, track, channel, profile, acousticLookup, moodCalibration, nowMs, recentAddedKeys)) continue
@@ -200,30 +201,65 @@ internal class RecommendationEngine(
                     moodCalibration = moodCalibration
                 )
 
-                if (topSize < topK || scored.score > topScores[topSize - 1]) {
-                    var pos = if (topSize < topK) topSize++ else topSize - 1
-                    while (pos > 0 && scored.score > topScores[pos - 1]) {
-                        topScores[pos] = topScores[pos - 1]
-                        topTracks[pos] = topTracks[pos - 1]
-                        topReasons[pos] = topReasons[pos - 1]
-                        pos--
+                if (useStratifiedPersonal) {
+                    val isHearted = fb.hearted || (hostBehavior?.isFavorite == true)
+                    if (isHearted) {
+                        heartedTop.offer(track, scored.reason, scored.score)
+                    } else {
+                        nonHeartedTop.offer(track, scored.reason, scored.score)
                     }
-                    topScores[pos] = scored.score
-                    topTracks[pos] = track
-                    topReasons[pos] = scored.reason
+                } else {
+                    nonHeartedTop.offer(track, scored.reason, scored.score)
                 }
             }
         }
 
         collectCandidates(respectCooldown = true, applySnooze = respectSnooze)
-        if (topSize == 0) {
+        if (heartedTop.size == 0 && nonHeartedTop.size == 0) {
             collectCandidates(respectCooldown = false, applySnooze = respectSnooze)
         }
-        if (topSize == 0 && respectSnooze) {
+        if (heartedTop.size == 0 && nonHeartedTop.size == 0 && respectSnooze) {
             collectCandidates(respectCooldown = false, applySnooze = false)
         }
-        if (topSize == 0) {
+        if (heartedTop.size == 0 && nonHeartedTop.size == 0) {
             return RecommendationPick(singleFallback!!, defaultChannelReason(channel, mode))
+        }
+
+        val chosenBucket = if (!useStratifiedPersonal) {
+            nonHeartedTop
+        } else {
+            when {
+                heartedTop.size == 0 -> nonHeartedTop
+                nonHeartedTop.size == 0 -> heartedTop
+                else -> {
+                    val recentTail = ArrayList<String>(4)
+                    val tailStart = (recentTrackKeys.size - 3).coerceAtLeast(0)
+                    for (i in tailStart until recentTrackKeys.size) {
+                        recentTail.add(recentTrackKeys[i])
+                    }
+                    if (currentTrackKey != null && recentTail.lastOrNull() != currentTrackKey) {
+                        if (recentTail.size >= 3) {
+                            recentTail.removeAt(0)
+                        }
+                        recentTail.add(currentTrackKey)
+                    }
+                    var recentHeartedInLast3 = 0
+                    for (key in recentTail) {
+                        if (isKeyHearted(snapshot, profile, key)) {
+                            recentHeartedInLast3++
+                        }
+                    }
+                    val lastWasHearted = recentTail.lastOrNull()?.let { isKeyHearted(snapshot, profile, it) } == true
+                    val pHeart = heartedBucketProbability(
+                        mode = mode,
+                        heartedCandidates = heartedTop.totalSeen,
+                        nonHeartedCandidates = nonHeartedTop.totalSeen,
+                        recentHeartedInLast3 = recentHeartedInLast3,
+                        lastWasHearted = lastWasHearted
+                    )
+                    if (random.nextDouble() < pHeart) heartedTop else nonHeartedTop
+                }
+            }
         }
 
         val temperature = when (channel) {
@@ -232,8 +268,86 @@ internal class RecommendationEngine(
             FmChannel.RecentAdded -> 0.75
             is FmChannel.Category -> 0.70
         }
-        val idx = sampleSoftmaxIndex(topScores, topSize, temperature)
-        return RecommendationPick(topTracks[idx]!!, topReasons[idx] ?: defaultChannelReason(channel, mode))
+        val idx = sampleSoftmaxIndex(chosenBucket.scores, chosenBucket.size, temperature)
+        return RecommendationPick(chosenBucket.tracks[idx]!!, chosenBucket.reasons[idx] ?: defaultChannelReason(channel, mode))
+    }
+
+    private class TopKBuffer(capacity: Int) {
+        val tracks = arrayOfNulls<FmTrack>(capacity)
+        val reasons = arrayOfNulls<String>(capacity)
+        val scores = DoubleArray(capacity)
+        var size = 0
+            private set
+        var totalSeen = 0
+            private set
+
+        fun clear() {
+            size = 0
+            totalSeen = 0
+        }
+
+        fun offer(track: FmTrack, reason: String, score: Double) {
+            totalSeen++
+            val capacity = scores.size
+            if (capacity == 0) return
+            if (size < capacity || score > scores[size - 1]) {
+                var pos = if (size < capacity) size++ else size - 1
+                while (pos > 0 && score > scores[pos - 1]) {
+                    scores[pos] = scores[pos - 1]
+                    tracks[pos] = tracks[pos - 1]
+                    reasons[pos] = reasons[pos - 1]
+                    pos--
+                }
+                scores[pos] = score
+                tracks[pos] = track
+                reasons[pos] = reason
+            }
+        }
+    }
+
+    private fun isKeyHearted(snapshot: LibrarySnapshot, profile: TasteProfileSnapshot, key: String): Boolean {
+        if (profile.feedbackFor(key).hearted) return true
+        val track = snapshot.byTrackKey[key] ?: return false
+        return snapshot.behaviorOf(track)?.isFavorite == true
+    }
+
+    internal fun heartedBucketProbability(
+        mode: FmMode,
+        heartedCandidates: Int,
+        nonHeartedCandidates: Int,
+        recentHeartedInLast3: Int,
+        lastWasHearted: Boolean
+    ): Double {
+        if (heartedCandidates <= 0) return 0.0
+        if (nonHeartedCandidates <= 0) return 1.0
+        val total = (heartedCandidates + nonHeartedCandidates).toDouble()
+        val ratio = heartedCandidates / total
+        val poolReadiness = 1.0 - exp(-heartedCandidates / 12.0)
+        val baseProb = when (mode) {
+            FmMode.DEFAULT -> {
+                val target = (0.22 + ratio * 0.40).coerceIn(0.22, 0.36)
+                maxOf(ratio.coerceAtMost(0.36), target * poolReadiness)
+            }
+            FmMode.FAMILIAR -> {
+                val target = (0.68 + ratio * 0.35).coerceIn(0.68, 0.80)
+                val familiarReadiness = 1.0 - exp(-heartedCandidates / 5.0)
+                maxOf(ratio.coerceAtMost(0.80), target * familiarReadiness)
+            }
+            FmMode.EXPLORE -> {
+                val target = (0.04 + ratio * 0.10).coerceIn(0.04, 0.08)
+                target * poolReadiness
+            }
+        }
+        val streakFactor = when (mode) {
+            FmMode.DEFAULT -> when {
+                recentHeartedInLast3 >= 2 -> 0.25
+                lastWasHearted -> 0.55
+                else -> 1.0
+            }
+            FmMode.FAMILIAR -> if (recentHeartedInLast3 >= 3) 0.55 else 1.0
+            FmMode.EXPLORE -> if (lastWasHearted) 0.20 else 1.0
+        }
+        return (baseProb * streakFactor).coerceIn(0.0, 0.92)
     }
 
     private fun buildContext(
@@ -533,13 +647,18 @@ internal class RecommendationEngine(
         val addedTimeMs = hostBehavior?.addedTimeMs ?: 0L
         if (channel == FmChannel.Personal) {
             modeBias = when (mode) {
-                FmMode.DEFAULT -> (if (fb.hearted) 0.45 else 0.0) + (if (hostBehavior?.isFavorite == true) 0.15 else 0.0)
-                FmMode.FAMILIAR -> (if (isHearted) 0.90 else 0.0) + (totalPlays.coerceAtMost(15) * 0.08)
+                FmMode.DEFAULT -> {
+                    val staleness = (daysSincePlayed / 60.0).coerceAtMost(1.0)
+                    (if (fb.hearted) 0.12 else 0.0) +
+                        (if (hostBehavior?.isFavorite == true) 0.05 else 0.0) +
+                        staleness * 0.15
+                }
+                FmMode.FAMILIAR -> (if (isHearted) 0.70 else 0.0) + (totalPlays.coerceAtMost(15) * 0.08)
                 FmMode.EXPLORE -> {
                     val rarity = 1.0 / (1.0 + totalPlays * 0.65)
                     val staleness = (daysSincePlayed / 60.0).coerceAtMost(1.0)
                     freshBoost = recentAddedBoost(addedTimeMs, nowMs, totalPlays)
-                    rarity * 0.95 + staleness * 0.35 + freshBoost - (if (fb.hearted) 0.30 else 0.0)
+                    rarity * 0.95 + staleness * 0.35 + freshBoost - (if (isHearted) 0.30 else 0.0)
                 }
             }
             if (timeOfDayEnabled) {

@@ -320,4 +320,103 @@ class RecommendationEngineTest {
         val diffTimbre = AcousticVector(110f, 0.65f, 0.50f, 0.45f, 0.5f, 0.4f, 0.2f, 0.08f, 0.48f, -0.6f, 0.5f, -0.5f, 0.4f, -0.4f, 0.5f)
         assertTrue(engine.acousticSimilarity(base, similar) > engine.acousticSimilarity(base, diffTimbre) + 0.08)
     }
+
+    @Test
+    fun `large hearted pool preserves clear separation across default familiar and explore modes`() {
+        val nowMs = 200L * 86_400_000L
+        val tracks = (0 until 1_000).map { i ->
+            val artist = "歌手 ${(i % 80) + 1}"
+            val genre = when (i % 5) {
+                0 -> "流行"
+                1 -> "摇滚"
+                2 -> "民谣"
+                3 -> "电子"
+                else -> "爵士"
+            }
+            FmTrack("lib$i", "曲目 $i", artist, "专辑 ${(i / 8) + 1}", artist, "D:/Lib/lib$i.flac", 2000 + (i % 25), genre, 210_000L)
+        }
+        val heartedIds = (0 until 210).map { "lib$it" }.toSet()
+        val behaviors = tracks.associate { t ->
+            val isFav = t.id in heartedIds
+            t.id to HostTrackBehavior(
+                trackId = t.id,
+                path = t.path,
+                playCount = if (isFav) 10 else 1,
+                addedTimeMs = nowMs - 100L * 86_400_000L,
+                lastPlayedAtMs = if (isFav) nowMs - 3L * 86_400_000L else nowMs - 40L * 86_400_000L,
+                totalListenDurationMs = if (isFav) 200_000L else 0L,
+                isFavorite = isFav
+            )
+        }
+        val profileMap = tracks.filter { it.id in heartedIds }.associate { t ->
+            t.trackKey to TrackFeedback(hearted = true, completions = 6, lastPlayedAtMs = nowMs - 3L * 86_400_000L)
+        }
+        val snap = LibrarySnapshot(tracks, HostBehaviorSnapshot(behaviors, emptyMap(), true), createdAtMs = nowMs)
+        val profile = TasteProfileSnapshot(profileMap)
+
+        fun simulate(mode: FmMode, seed: Int): Pair<Int, Int> {
+            val engine = RecommendationEngine(clock = { nowMs }, random = Random(seed))
+            val recent = ArrayDeque<String>()
+            var currentKey: String? = null
+            var heartedCount = 0
+            var streak = 0
+            var maxStreak = 0
+            repeat(60) {
+                val picked = assertNotNull(
+                    engine.pickNext(snap, FmChannel.Personal, mode, profile, recent.toList(), currentKey)
+                )
+                if (picked.id in heartedIds) {
+                    heartedCount++
+                    streak++
+                    if (streak > maxStreak) maxStreak = streak
+                } else {
+                    streak = 0
+                }
+                currentKey = picked.trackKey
+                recent.addLast(picked.trackKey)
+                if (recent.size > 32) recent.removeFirst()
+            }
+            return heartedCount to maxStreak
+        }
+
+        val (defaultHearted, defaultMaxStreak) = simulate(FmMode.DEFAULT, 101)
+        val (familiarHearted, _) = simulate(FmMode.FAMILIAR, 101)
+        val (exploreHearted, _) = simulate(FmMode.EXPLORE, 101)
+
+        assertTrue(defaultHearted in 5..26, "Expected DEFAULT to mix hearted & non-hearted cleanly, got $defaultHearted/60")
+        assertTrue(defaultMaxStreak <= 4, "Expected DEFAULT max consecutive hearted streak <= 4, got $defaultMaxStreak")
+        assertTrue(familiarHearted >= defaultHearted + 12, "Expected FAMILIAR ($familiarHearted) clearly above DEFAULT ($defaultHearted)")
+        assertTrue(familiarHearted < 60, "Expected FAMILIAR to still mix in some non-hearted tracks, got $familiarHearted/60")
+        assertTrue(exploreHearted <= 8 && exploreHearted < defaultHearted, "Expected EXPLORE ($exploreHearted) well below DEFAULT ($defaultHearted)")
+    }
+
+    @Test
+    fun `small hearted pool in large library scales gracefully without spamming`() {
+        val nowMs = 200L * 86_400_000L
+        val tracks = (0 until 500).map { i ->
+            val artist = "歌手 ${(i % 50) + 1}"
+            FmTrack("s$i", "曲目 $i", artist, "专辑 ${(i / 6) + 1}", artist, "D:/Small/s$i.flac", 2010 + (i % 15), "流行", 200_000L)
+        }
+        val heartedIds = setOf("s0", "s1", "s2")
+        val profile = TasteProfileSnapshot(
+            tracks.filter { it.id in heartedIds }.associate { t ->
+                t.trackKey to TrackFeedback(hearted = true, completions = 5, lastPlayedAtMs = nowMs - 2L * 86_400_000L)
+            }
+        )
+        val snap = LibrarySnapshot(tracks, createdAtMs = nowMs)
+        val engine = RecommendationEngine(clock = { nowMs }, random = Random(202))
+        val recent = ArrayDeque<String>()
+        var currentKey: String? = null
+        var heartedCount = 0
+        repeat(60) {
+            val picked = assertNotNull(
+                engine.pickNext(snap, FmChannel.Personal, FmMode.DEFAULT, profile, recent.toList(), currentKey)
+            )
+            if (picked.id in heartedIds) heartedCount++
+            currentKey = picked.trackKey
+            recent.addLast(picked.trackKey)
+            if (recent.size > 32) recent.removeFirst()
+        }
+        assertTrue(heartedCount <= 12, "Expected small hearted pool (3/500) not to spam in DEFAULT, got $heartedCount/60")
+    }
 }
